@@ -93,8 +93,12 @@ function fmtErr(prefix, data, map = {}) {
    流程（2026-11 百度改版后口径，issue #3）：GET 分享页 → POST share/verify 验提取码
    得 randsk(BDCLND) → 重取分享页拿 share_uk/bdstoken → share/list 新口径
    （shorturl + bdstoken + root/dir）列目录。只需 BDUSS；STOKEN 非必需。
-   取直链仍走 api/sharedownload 老参数：百度已把该接口的响应改成加密串，
-   且新参数 jsToken / path_list 前缀的来源未定位，暂未恢复，见 issue #3。 */
+   取直链主路走 api/sharedownload；改版后它可能回加密串（list 是字符串）或
+   118/113 等错误、拿不到明文链接，此时自动兜底：把文件转存进访客自己的
+   网盘（/ym-pan-transfer/日期 子文件夹），再用 filemetas 取自己网盘的 PCS
+   直链（社区实证：LinkSwift issue #532 的 transfer → filemetas 路径可用）。
+   兜底只对访客自己的凭证做；部署者 env 兜底凭证绝不转存（防把文件塞进
+   部署者网盘），见 issue #3。 */
 const bd = {
   cred(cred, env) {
     const bduss = (cred.bduss || env.BDUSS || '').trim();
@@ -190,7 +194,7 @@ const bd = {
     }
     return { ctx: { ...meta, jar: jarOut, dir }, files, path: dir };
   },
-  async download(cred, env, ctx, file) {
+  async download(cred, env, ctx, file, credSrc) {
     if (!ctx || !ctx.shareid) throw new Error('会话已过期，请重新解析一次');
     const jar = new Jar(ctx.jar);
     // S2 配套：list 下发的 ctx 已剥掉 env 来源 BDUSS，这里按本次服务端解析到的
@@ -199,6 +203,7 @@ const bd = {
       const b = String((cred && cred.bduss) || '').trim();
       if (b) jar.map.set('BDUSS', b);
     }
+    const dlHeaders = { 'User-Agent': 'netdisk;P2SP;2.2.60.26', Cookie: `BDUSS=${(cred.bduss || env.BDUSS || '').trim()}` };
     const r = await reqJson(`https://pan.baidu.com/api/sharedownload?app_id=250528&channel=chunlei&clienttype=12&web=1&sign=${ctx.sign}&timestamp=${ctx.timestamp}`, {
       method: 'POST', jar,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: 'https://pan.baidu.com/' },
@@ -207,18 +212,78 @@ const bd = {
         fid_list: `[${file.id}]`, primaryid: ctx.shareid, uk: ctx.uk, product: 'share', type: 'nolimit',
       }),
     });
-    if (!r.data || r.data.errno !== 0 || !r.data.list || !r.data.list[0] || !r.data.list[0].dlink) {
-      throw new Error(fmtErr('取直链失败', r.data, {
-        '9013': '今日解析量触发百度风控（约 200–300GB 上限），明天再试',
-        '8001': '需要先转存才能下载（文件受限）', '31390': '触发百度风控，请稍后再试',
-        '-21': '签名过期，请重新解析一次',
+    if (r.data && r.data.errno === 0 && Array.isArray(r.data.list) && r.data.list[0] && r.data.list[0].dlink) {
+      return {
+        url: r.data.list[0].dlink, name: file.name, headers: dlHeaders,
+        note: '百度直链必须带下面的 UA 和 BDUSS Cookie 才能下载：复制到 1DM+/ADM 时把请求头一起填上，或用 aria2 命令。链接约 8 小时有效。注意：若本次用的是部署者在环境变量里配的兜底凭证，出于防泄露，响应里不会下发该 Cookie（请求头区不会显示 Cookie 一项），这类部署的直链请用你自己填的凭证重新解析后再下载。',
+      };
+    }
+    // 主路没拿到明文链接（改版后 sharedownload 可能回加密串——list 是字符串——
+    // 或 118/113 等错误）：自动走转存兜底（见 downloadViaTransfer）。
+    const firstErr = fmtErr('取直链失败', r.data, {
+      '9013': '今日解析量触发百度风控（约 200–300GB 上限），明天再试',
+      '8001': '需要先转存才能下载（文件受限）', '31390': '触发百度风控，请稍后再试',
+      '-21': '签名过期，请重新解析一次',
+      '118': '分享页校验未过（百度新版校验）', '113': '签名校验未过（百度新版校验）',
+    });
+    // env 兜底凭证是部署者的账号：转存等于把文件塞进部署者网盘，绝不允许。
+    if (credSrc && credSrc.bduss === 'env') {
+      throw new Error(firstErr + '。本站当前用的是部署者兜底凭证，无法走转存兜底，请在「凭证」里填你自己的 BDUSS 后重试');
+    }
+    let viaUrl;
+    try { viaUrl = await bd.downloadViaTransfer(jar, ctx, file); }
+    catch (e) { throw new Error(`${firstErr}；自动转存兜底也失败：${e.message}`); }
+    return {
+      url: viaUrl, name: file.name, headers: dlHeaders,
+      note: '百度直链接口改版后这次没返回明文链接，已自动把文件转存到你自己网盘的 /ym-pan-transfer 文件夹再取的直链。下载同样要带下面的 UA 和 BDUSS Cookie：复制到 1DM+/ADM 时把请求头一起填上，或用 aria2 命令。链接约 8 小时有效；转存文件夹按日期分子目录，前天以前的会自动清理，你也可以在网盘里手动删。',
+    };
+  },
+  // 转存兜底：share/transfer 把分享文件转存进访客自己的网盘 → filemetas
+  // （dlink=1）取自己网盘的 PCS 直链。社区实证（LinkSwift issue #532）：
+  // transfer 回 extra.list[].to_fs_id，filemetas 回 d.pcs.baidu.com 直链，
+  // Range 请求 206 可用。转存目录 /ym-pan-transfer/<yyyymmdd> 按天分：
+  // 转存会保留源文件时间戳，不能按文件时间判断新旧，只能按日期目录清理；
+  // 不删今天/昨天的目录（刚转存的文件删掉直链立刻 404），前天以前的整夹删。
+  async downloadViaTransfer(jar, ctx, file) {
+    const root = '/ym-pan-transfer';
+    const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const dir = `${root}/${day}`;
+    const common = 'channel=chunlei&web=1&app_id=250528&clienttype=0' + (ctx.bdstoken ? `&bdstoken=${ctx.bdstoken}` : '');
+    const postForm = (u, body) => reqJson(u, {
+      method: 'POST', jar,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: 'https://pan.baidu.com/' },
+      body: form(body),
+    });
+    // 建根目录与今日子目录（已存在回 -8，忽略结果）
+    for (const p of [root, dir]) {
+      try { await postForm(`https://pan.baidu.com/api/create?a=commit&${common}`, { path: p, isdir: '1', block_list: '[]' }); } catch (e) { /* 失败不致命，转存时会再报 */ }
+    }
+    // 顺手清理前天以前的日期子目录（尽力而为，失败忽略）
+    try {
+      const lr = await reqJson(`https://pan.baidu.com/api/list?dir=${encodeURIComponent(root)}&order=name&desc=0&num=100&${common}`, { jar, headers: { Referer: 'https://pan.baidu.com/' } });
+      const cutoff = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
+      const stale = ((lr.data && lr.data.list) || [])
+        .filter(f => (f.isdir === 1 || f.isdir === '1') && /\/\d{8}$/.test(f.path || '') && f.path.slice(-8) < cutoff)
+        .map(f => f.path);
+      if (stale.length) await postForm(`https://pan.baidu.com/api/filemanager?opera=delete&${common}`, { filelist: JSON.stringify(stale) });
+    } catch (e) { /* 清理失败忽略 */ }
+    const tr = await reqJson(`https://pan.baidu.com/share/transfer?shareid=${ctx.shareid}&from=${ctx.uk}&${common}&sekey=${encodeURIComponent(ctx.randsk || '')}`, {
+      method: 'POST', jar,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: `https://pan.baidu.com/s/1${ctx.surl}` },
+      body: form({ fsidlist: `[${file.id}]`, path: dir, ondup: 'newcopy', async: '0' }),
+    });
+    const toId = tr.data && tr.data.extra && tr.data.extra.list && tr.data.extra.list[0] && tr.data.extra.list[0].to_fs_id;
+    if (!tr.data || tr.data.errno !== 0 || !toId) {
+      throw new Error(fmtErr('转存失败', tr.data, {
+        '8001': '文件受限，无法转存', '-30': '文件可能已被删除', '111': '有未完成的转存任务，请稍后重试', '12': '转存目录异常，请稍后重试',
       }));
     }
-    return {
-      url: r.data.list[0].dlink, name: file.name,
-      headers: { 'User-Agent': 'netdisk;P2SP;2.2.60.26', Cookie: `BDUSS=${(cred.bduss || env.BDUSS || '').trim()}` },
-      note: '百度直链必须带下面的 UA 和 BDUSS Cookie 才能下载：复制到 1DM+/ADM 时把请求头一起填上，或用 aria2 命令。链接约 8 小时有效。注意：若本次用的是部署者在环境变量里配的兜底凭证，出于防泄露，响应里不会下发该 Cookie（请求头区不会显示 Cookie 一项），这类部署的直链请用你自己填的凭证重新解析后再下载。',
-    };
+    const fm = await reqJson(`https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=${encodeURIComponent(`[${toId}]`)}&dlink=1`, {
+      jar, headers: { Referer: 'https://pan.baidu.com/' },
+    });
+    const dlink = fm.data && fm.data.list && fm.data.list[0] && fm.data.list[0].dlink;
+    if (!dlink) throw new Error(fmtErr('转存成功但取直链失败', fm.data, {}));
+    return dlink;
   },
 };
 
@@ -1421,7 +1486,7 @@ const ADAPTERS = {
   baidu: {
     credKeys: ['bduss', 'stoken'],
     list: (b, env) => bd.list(b.url, b.pwd, b.cred, env, b.ctx, b.credSrc),
-    download: (b, env) => bd.download(b.cred, env, b.ctx, b.file),
+    download: (b, env) => bd.download(b.cred, env, b.ctx, b.file, b.credSrc),
   },
   aliyun: {
     credKeys: ['aliAuth'],
