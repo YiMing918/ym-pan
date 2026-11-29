@@ -5,6 +5,7 @@ import { onRequest } from '../functions/api/parse.js';
 const J = (obj, headers = {}) => new Response(JSON.stringify(obj), { status: 200, headers: { 'content-type': 'application/json', ...headers } });
 const T = (txt, headers = {}) => new Response(txt, { status: 200, headers });
 
+let transferCalls = 0;
 globalThis.fetch = async (url, opts = {}) => {
   const u = String(url);
   if (/pan\.baidu\.com\/s\/1/.test(u)) return T('<html>{"share_uk":12345,"shareid":6789,"sign":"SGN","timestamp":1700000000}</html>', { 'set-cookie': 'PANPSC=xyz; path=/' });
@@ -13,7 +14,16 @@ globalThis.fetch = async (url, opts = {}) => {
     { fs_id: 111, server_filename: 'a.zip', size: 2048, isdir: 0, path: '/a.zip' },
     { fs_id: 112, server_filename: 'dir1', size: 0, isdir: 1, path: '/dir1' },
   ] });
-  if (u.includes('api/sharedownload')) return J({ errno: 0, list: [{ dlink: 'https://d.pcs.example/a.zip?x=1' }] });
+  if (u.includes('api/sharedownload')) {
+    // fs_id 113 模拟改版后的加密响应（list 是字符串不是数组）→ 应走转存兜底
+    if (String(opts.body || '').includes('113')) return J({ errno: 0, list: 'ENCRYPTED_LIST_STRING' });
+    return J({ errno: 0, list: [{ dlink: 'https://d.pcs.example/a.zip?x=1' }] });
+  }
+  if (u.includes('share/transfer')) { transferCalls++; return J({ errno: 0, extra: { list: [{ from_fs_id: 113, to_fs_id: 999001 }] } }); }
+  if (u.includes('pan.baidu.com/api/create')) return J({ errno: 0 });
+  if (u.includes('pan.baidu.com/api/list')) return J({ errno: 0, list: [] });
+  if (u.includes('pan.baidu.com/api/filemanager')) return J({ errno: 0 });
+  if (u.includes('xpan/multimedia')) return J({ errno: 0, list: [{ dlink: 'https://d.pcs.example/big.mkv?y=2' }] });
   if (u.includes('get_share_token')) return J({ share_token: 'tok123' });
   if (u.includes('list_by_share')) return J({ items: [{ file_id: 'f1', name: 'b.mp4', size: 4096, type: 'file' }] });
   if (u.includes('get_share_link_download_url')) return J({ download_url: 'https://dl.aliyun.example/b.mp4' });
@@ -69,6 +79,11 @@ chk('baidu list 2 项', r.ok && r.files.length === 2 && r.files[1].dir === true)
 chk('baidu randsk 解码', r.ok && r.ctx.randsk === 'abc=');
 let d = await call({ drive: 'baidu', action: 'download', cred: { bduss: 'TESTBDUSS' }, ctx: r.ctx, file: r.files[0] });
 chk('baidu dlink', d.ok && d.url.includes('d.pcs.example') && /BDUSS=TESTBDUSS/.test(d.headers.Cookie));
+let d2 = await call({ drive: 'baidu', action: 'download', cred: { bduss: 'TESTBDUSS' }, ctx: r.ctx, file: { id: '113', name: 'big.mkv' } });
+chk('baidu 加密响应走转存兜底', d2.ok && d2.url.includes('big.mkv') && transferCalls === 1 && /转存/.test(d2.note || ''), JSON.stringify(d2).slice(0, 220));
+const envCtx = { shareid: '6789', uk: '12345', surl: 'AbCdEfGh', randsk: 'abc=', jar: 'BDUSS=ENVBDUSS; BDCLND=abc%3D', sign: 'SGN', timestamp: '1700000000', bdstoken: '' };
+let d3 = await call({ drive: 'baidu', action: 'download', cred: {}, ctx: envCtx, file: { id: '113', name: 'big.mkv' } }, 'POST', { BDUSS: 'ENVBDUSS' });
+chk('baidu env 兜底凭证不转存', !d3.ok && transferCalls === 1 && /兜底凭证/.test(d3.error || ''), JSON.stringify(d3).slice(0, 220));
 
 r = await call({ drive: 'aliyun', action: 'list', url: 'https://www.aliyundrive.com/s/AbCd123', pwd: '', cred: {} });
 chk('aliyun list', r.ok && r.files[0].name === 'b.mp4');
