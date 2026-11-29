@@ -92,8 +92,11 @@ function fmtErr(prefix, data, map = {}) {
 /* ================= 百度网盘 =================
    流程（2026-11 百度改版后口径，issue #3）：GET 分享页 → POST share/verify 验提取码
    得 randsk(BDCLND) → 重取分享页拿 share_uk/bdstoken → share/list 新口径
-   （shorturl + bdstoken + root/dir）列目录。只需 BDUSS；STOKEN 非必需。
-   取直链主路走 api/sharedownload；改版后它可能回加密串（list 是字符串）或
+   （shorturl + bdstoken + root/dir）列目录。取页面/列目录全程匿名，不预置 BDUSS
+   （CF 出口带登录态取分享页会被百度踢进 passport 死循环）；取直链时先由
+   share/tplconfig 取 sign/timestamp（剥掉 BDUSS 的会话），再注入 BDUSS 走
+   api/sharedownload；BDUSS 只在取直链这一步用，STOKEN 非必需。
+   主路回加密串（list 是字符串）或 118/113 等错误、拿不到明文链接时，自动兜底：
    118/113 等错误、拿不到明文链接，此时自动兜底：把文件转存进访客自己的
    网盘（/ym-pan-transfer/日期 子文件夹），再用 filemetas 取自己网盘的 PCS
    直链（社区实证：LinkSwift issue #532 的 transfer → filemetas 路径可用）。
@@ -101,10 +104,11 @@ function fmtErr(prefix, data, map = {}) {
    部署者网盘），见 issue #3。 */
 const bd = {
   cred(cred, env) {
-    const bduss = (cred.bduss || env.BDUSS || '').trim();
-    if (!bduss) throw new Error('未填百度 BDUSS：请在「凭证」里粘贴你自己百度账号的 BDUSS（只存你浏览器）');
-    const jar = new Jar(`BDUSS=${bduss}` + (cred.stoken ? `; STOKEN=${cred.stoken.trim()}` : ''));
-    return jar;
+    // 2026-11 实测：公开分享 + 提取码的「取页面 / 列目录 / tplconfig」全程可匿名，
+    // 不需要登录态；BDUSS 只在最后一步 sharedownload 用得上。
+    // 且 CF 出口带真实 BDUSS 去取分享页会被百度踢进 passport 登录死循环
+    // （Too many redirects），所以这里不预置 BDUSS，由 download() 单独注入。
+    return new Jar('');
   },
   surl(url) {
     let m = url.match(/pan\.baidu\.com\/s\/1([A-Za-z0-9_-]+)/) || url.match(/pan\.baidu\.com\/s\/([A-Za-z0-9_-]+)/)
@@ -142,6 +146,9 @@ const bd = {
     const randsk = jar.get('BDCLND');
     if (!randsk) throw new Error('验证通过但没拿到 randsk（BDCLND），百度流程有变');
     meta.randsk = decodeURIComponent(randsk);
+    // 取链时 extra.sekey 要的是 BDCLND 的「原样」（保留 %3D 这类转义），
+    // 不是 decode 后的值——实测 decode 过的会被拒，所以两份都留着。
+    meta.sekey = randsk;
     // 带提取码的分享第一次 GET 落在提码页（/share/init），落地页里没有 share_uk/bdstoken；
     // verify 通过后重取一次分享页，以第二次读到的值为准（issue #3 复现报告口径）。
     try {
@@ -158,28 +165,27 @@ const bd = {
     let dir = (ctx && ctx.dir) || '/';
     if (!meta) { meta = await bd.open(url, pwd, cred, env); dir = '/'; }
     const jar = new Jar(meta.jar);
-    // S2 配套（同 download）：复用已剥离 BDUSS 的 ctx 翻子目录时，服务端按本次
-    // 解析到的凭证把 BDUSS 补回工作罐（不下发），保证翻页/进子目录行为不变。
-    if (!jar.get('BDUSS')) {
-      const b = String((cred && cred.bduss) || '').trim();
-      if (b) jar.map.set('BDUSS', b);
-    }
+    // 2026-11：列目录走匿名会话即可（实测 errno 0）。BDUSS 只在 download() 里注入，
+    // 避免 CF 出口带登录态取百度页面被踢进 passport 死循环。
     let r;
-    if (meta.bdstoken) {
-      // 2026-11 改版新口径（issue #3）：shorturl + bdstoken + root/dir；老 uk+shareid+sekey
-      // 口径已被上游废弃（实测返回 -7/2）。参数顺序与浏览器抓包一致（含 web=5 与 web=1 并存）。
+    {
+      // 2026-11 改版新口径（issue #3）：shorturl + bdstoken + root/dir。
+      // 匿名会话拿不到 bdstoken（匿名分享页里没有这个字段），实测留空同样可用，
+      // 所以不能拿 bdstoken 是否存在来分支——那样会退回已被上游废弃的老口径（-7 / 2）。
       const q = `shorturl=${meta.surl}&web=5&app_id=250528&desc=1&showempty=0&page=1&num=100&order=time`
         + (dir === '/' ? '&root=1' : `&root=0&dir=${encodeURIComponent(dir)}`)
-        + `&view_mode=1&channel=chunlei&web=1&bdstoken=${meta.bdstoken}&logid=&clienttype=0`;
+        + `&view_mode=1&channel=chunlei&web=1&bdstoken=${meta.bdstoken || ''}&logid=&clienttype=0`;
       r = await reqJson(`https://pan.baidu.com/share/list?${q}`, {
         jar, headers: { 'X-Requested-With': 'XMLHttpRequest', Referer: `https://pan.baidu.com/s/1${meta.surl}` },
       });
-    } else {
-      // 兜底：页面没读到 bdstoken 时退回老口径（旧页结构若恢复仍可用）
-      const api = `https://pan.baidu.com/share/list?app_id=250528&channel=chunlei&clienttype=0&web=1`
-        + `&uk=${meta.uk}&shareid=${meta.shareid}&order=other&desc=1&showempty=0&page=1&num=100`
-        + `&dir=${encodeURIComponent(dir)}&sekey=${encodeURIComponent(meta.randsk)}`;
-      r = await reqJson(api, { jar, headers: { Referer: 'https://pan.baidu.com/' } });
+      if (!r.data || r.data.errno !== 0) {
+        // 兜底：万一旧页结构恢复，老口径还能顶一下
+        const api = `https://pan.baidu.com/share/list?app_id=250528&channel=chunlei&clienttype=0&web=1`
+          + `&uk=${meta.uk}&shareid=${meta.shareid}&order=other&desc=1&showempty=0&page=1&num=100`
+          + `&dir=${encodeURIComponent(dir)}&sekey=${encodeURIComponent(meta.randsk)}`;
+        const r2 = await reqJson(api, { jar, headers: { Referer: 'https://pan.baidu.com/' } });
+        if (r2.data && r2.data.errno === 0) r = r2;
+      }
     }
     if (!r.data || r.data.errno !== 0) throw new Error(fmtErr('列目录失败', r.data, { '-9': '目录不存在或凭证失效', '-7': '链接出错（分享不存在、已失效或已被取消）' }));
     const files = (r.data.list || []).map(f => ({
@@ -196,20 +202,40 @@ const bd = {
   },
   async download(cred, env, ctx, file, credSrc) {
     if (!ctx || !ctx.shareid) throw new Error('会话已过期，请重新解析一次');
-    const jar = new Jar(ctx.jar);
-    // S2 配套：list 下发的 ctx 已剥掉 env 来源 BDUSS，这里按本次服务端解析到的
-    // 凭证重新注入会话罐（只在服务端用，不下发），取链行为与剥离前完全一致。
-    if (!jar.get('BDUSS')) {
-      const b = String((cred && cred.bduss) || '').trim();
-      if (b) jar.map.set('BDUSS', b);
+    const bduss = String((cred && cred.bduss) || env.BDUSS || '').trim();
+    if (!bduss) throw new Error('取直链需要百度 BDUSS：请在「凭证」里粘贴你自己的 BDUSS（只存你浏览器）');
+    // sign / timestamp 已不在分享页 HTML 里（2026-11 改版），改由 share/tplconfig 下发；
+    // 该接口必须在列目录之后调用，否则返回 errno 140。
+    //
+    // 关键：取 tplconfig 时**不能带登录态**。此时 bdstoken 为空，请求里若带 BDUSS，
+    // 百度会按登录态校验 -> Auth Login Params Not Corret -> passport 无限重定向。
+    // 所以先用「剥掉 BDUSS 的会话」取 sign，再去注入 BDUSS 走 sharedownload。
+    let sign = ctx.sign, ts = ctx.timestamp;
+    if (!sign || !ts) {
+      const jarAnon = new Jar(ctx.jar);
+      jarAnon.map.delete('BDUSS'); jarAnon.map.delete('STOKEN');
+      const tp = await reqJson(`https://pan.baidu.com/share/tplconfig?surl=1${ctx.surl}&fields=sign,timestamp&view_mode=1&channel=chunlei&web=1&app_id=250528&bdstoken=${ctx.bdstoken || ''}&logid=&clienttype=0`, {
+        jar: jarAnon, headers: { 'X-Requested-With': 'XMLHttpRequest', Referer: `https://pan.baidu.com/s/1${ctx.surl}` },
+      });
+      const d = (tp.data && tp.data.data) || {};
+      if (d.sign) sign = d.sign;
+      if (d.timestamp) ts = String(d.timestamp);
     }
-    const dlHeaders = { 'User-Agent': 'netdisk;P2SP;2.2.60.26', Cookie: `BDUSS=${(cred.bduss || env.BDUSS || '').trim()}` };
-    const r = await reqJson(`https://pan.baidu.com/api/sharedownload?app_id=250528&channel=chunlei&clienttype=12&web=1&sign=${ctx.sign}&timestamp=${ctx.timestamp}`, {
+    if (!sign || !ts) throw new Error('取链失败：没拿到 sign/timestamp（分享页或 tplconfig 口径又变了）');
+    // BDUSS 只在这一步注入：sharedownload 需要登录态，其余请求保持匿名。
+    const jar = new Jar(ctx.jar);
+    jar.map.set('BDUSS', bduss);
+    const stoken = String((cred && cred.stoken) || env.BDUSS_STOKEN || '').trim();
+    if (stoken) jar.map.set('STOKEN', stoken);
+    const dlHeaders = { 'User-Agent': 'netdisk;P2SP;2.2.60.26', Cookie: `BDUSS=${bduss}` };
+    // 实测口径（2026-11）：clienttype=0、encrypt=0、不带 path_list、不带 type=nolimit；
+    // 带 encrypt=1 或 path_list 一律 errno 118。
+    const r = await reqJson(`https://pan.baidu.com/api/sharedownload?app_id=250528&channel=chunlei&clienttype=0&web=1&sign=${encodeURIComponent(sign)}&timestamp=${ts}`, {
       method: 'POST', jar,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: 'https://pan.baidu.com/' },
       body: form({
-        encrypt: '0', extra: JSON.stringify({ sekey: ctx.randsk }),
-        fid_list: `[${file.id}]`, primaryid: ctx.shareid, uk: ctx.uk, product: 'share', type: 'nolimit',
+        encrypt: '0', extra: JSON.stringify({ sekey: ctx.sekey || ctx.randsk }),
+        fid_list: `[${file.id}]`, primaryid: ctx.shareid, uk: ctx.uk, product: 'share',
       }),
     });
     if (r.data && r.data.errno === 0 && Array.isArray(r.data.list) && r.data.list[0] && r.data.list[0].dlink) {

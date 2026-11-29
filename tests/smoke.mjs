@@ -73,7 +73,11 @@ const info = await call(null, 'GET');
 chk('GET drives=11', info.ok && Object.keys(info.drives).length === 11);
 
 let r = await call({ drive: 'baidu', action: 'list', url: 'https://pan.baidu.com/s/1AbCdEfGh', pwd: '1234', cred: {} });
-chk('baidu 缺 BDUSS 报错', !r.ok && /BDUSS/.test(r.error), r.error);
+// 2026-11 改版后口径：公开分享 + 提取码的「取页面 / 列目录」全程可匿名，不再强制 BDUSS。
+// 且 CF 出口带真实 BDUSS 取分享页会被百度踢进 passport 死循环，故 cred() 不再预置 BDUSS。
+chk('baidu 匿名可列目录', r.ok && r.files.length === 2, r.error);
+let dNoCred = await call({ drive: 'baidu', action: 'download', cred: {}, ctx: r.ctx, file: r.files[0] });
+chk('baidu 取链仍要 BDUSS', !dNoCred.ok && /BDUSS/.test(dNoCred.error), dNoCred.error);
 r = await call({ drive: 'baidu', action: 'list', url: 'https://pan.baidu.com/s/1AbCdEfGh', pwd: '1234', cred: { bduss: 'TESTBDUSS' } });
 chk('baidu list 2 项', r.ok && r.files.length === 2 && r.files[1].dir === true);
 chk('baidu randsk 解码', r.ok && r.ctx.randsk === 'abc=');
