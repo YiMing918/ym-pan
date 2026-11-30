@@ -1206,7 +1206,12 @@ const pan123 = {
     if (!u && cred.p123Token) { data = await attempt(true); u = data && data.data && data.data.DownloadURL; authed = true; }
     if (!u) {
       const code = data && data.code;
-      if (code === 5112 || code === 401) throw new Error(cred.p123Token ? '123 取链被拒（5112）：可能超出免费流量额度或该文件需付费下载' : '123 取链需要登录（5112）：请在保险箱/凭证里存入你 123 账号的 Authorization 后重试；小文件偶尔可匿名直下，这个没轮上');
+      if (code === 5113) throw new Error('分享方的提取流量包不足（5113）：这是分享者那边的下载流量额度用完了，不是你的问题、令牌也没问题，现在任何工具都取不出这个分享的直链。可以先在 123 云盘 App 里打开这个分享、把文件转存到你自己的网盘再下载（走你自己的额度），或等分享者补充流量后再来取链');
+      if (code === 5112 || code === 401) throw new Error(cred.p123Token
+        ? (code === 401
+          ? '123 令牌已失效（401）：请重新点「123 扫码登录」，或更新保险箱里的 Authorization 后重试'
+          : '123 取链被拒（5112）：带令牌也被拒——123 对过期令牌也回 5112，多半是令牌已失效，请重新点「123 扫码登录」刷新令牌；若刚登录过仍被拒，可能是今日免费下载额度用完或该文件需付费下载')
+        : '123 取链需要登录（5112）：请在保险箱/凭证里存入你 123 账号的 Authorization 后重试；小文件偶尔可匿名直下，这个没轮上');
       throw new Error(fmtErr('123 取链失败', data));
     }
     const real = await pan123.resolveHops(pan123.decodeUrl(u));
