@@ -2,9 +2,9 @@
 
 把网盘分享链接解析成**真实直链**，交给 1DM+、ADM、aria2 等下载器下载；另带短视频去水印解析。部署在 Cloudflare Pages + Functions，免费额度内运行，**跟着本文一步一步做就能部署出你自己的一个站**。
 
-![Version](https://img.shields.io/badge/版本-v1.9.15-blue) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages%20%2B%20Functions-f38020) ![License](https://img.shields.io/badge/license-MIT-green) ![Drives](https://img.shields.io/badge/%E7%BD%91%E7%9B%98-11%20%E5%AE%B6-blue) ![Video](https://img.shields.io/badge/%E8%A7%86%E9%A2%91%E8%A7%A3%E6%9E%90-9%20%E5%B9%B3%E5%8F%B0-ff69b4) ![Price](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%88%90%E6%9C%AC-%E5%85%8D%E8%B4%B9%E9%A2%9D%E5%BA%A6%E5%86%85-brightgreen)
+![Version](https://img.shields.io/badge/版本-v1.9.16-blue) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages%20%2B%20Functions-f38020) ![License](https://img.shields.io/badge/license-MIT-green) ![Drives](https://img.shields.io/badge/%E7%BD%91%E7%9B%98-11%20%E5%AE%B6-blue) ![Video](https://img.shields.io/badge/%E8%A7%86%E9%A2%91%E8%A7%A3%E6%9E%90-9%20%E5%B9%B3%E5%8F%B0-ff69b4) ![Price](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%88%90%E6%9C%AC-%E5%85%8D%E8%B4%B9%E9%A2%9D%E5%BA%A6%E5%86%85-brightgreen)
 
-**[下载最新版](https://github.com/YiMing918/ym-pan/releases/latest) · [博客教程](https://bk.ymaym.top/post/ym-pan-guide)**
+**[下载最新版](https://github.com/YiMing918/ym-pan/releases/latest)**
 
 > **定位说清楚**：本站只产直链、**不中转文件流量**（不违反 CF 条款、不吃带宽额度）；解析只用**你自己账号**的凭证调官方接口，没有公共账号池——速度与额度取决于你自己的账号等级。别人家的「免登录解析站」登的是站长养的别人账号（烧号连坐），本站不做那种。
 
@@ -873,6 +873,7 @@ README.md                   你正在看的这份
 
 ## 版本历史
 
+- **v1.9.16（2026-11-30）**：123 取链报错分清三种——没令牌、令牌失效、分享方流量包用完（5113），分别给出明确提示。
 - **v1.9.15（2026-11-29）**：百度取直链按 wangshifenfei 实测修复（issue #3）：jsToken 不是必需参数，errno 118 的真因是 encrypt=1 与 path_list。列目录全程匿名（cred 不再强制 BDUSS、不预置进会话罐），新口径无条件优先、老口径只作兜底；sign/timestamp 改由 share/tplconfig 取、且必须用剥掉 BDUSS 的会话（带登录态会进 passport 死循环）；sharedownload 改 clienttype=0、去掉 type=nolimit、sekey 用 BDCLND 原值。直取优先、取不到再走 v1.9.14 的转存兜底（保留作第二道）。
 - **v1.9.14（2026-11-29）**：百度取直链补转存兜底（issue #3 后半）：改版后 `api/sharedownload` 有时回加密串（list 是字符串）或 118/113 错误、拿不到明文链接，现在这类情况自动把文件转存进访客自己的网盘（`/ym-pan-transfer` 按日期分子文件夹，前天以前的自动清理），再用 filemetas 取自己网盘的 PCS 直链。只对访客自己的 BDUSS 走兜底；部署者的 env 兜底凭证不转存（防把文件塞进部署者网盘），会明确报错提示改填自己的 BDUSS。另说明：分享直链约 100KB/s 是百度对非会员账号的服务端限速，解析端解除不了；转存后走自己网盘的下载通道，通常比分享直链快。
 - **v1.9.13（2026-11-27）**：逐按钮实测修三处。① 短视频解析一报错，「解析」按钮就永久变灰、必须刷新页面才能再用——恢复按钮的代码被失败分支的提前返回跳过了，改走 finally 必达（主解析按钮本来就是这个写法）。② 主解析框里链接为空时点解析，旧的红色报错条不再残留。③ 抖音/快手短链被平台拦了验证页、没跳到作品页时，不再误报「需要短链」（链接本来就是短链），改成如实说明。
