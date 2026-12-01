@@ -70,7 +70,7 @@ def probe_structure():
     # expect 为「可接受报错子串」列表，任一命中即视为口径正常（假分享会穿过识别层直达上游，
     # 上游的结构化报错同样是健康形状；2026-11-07 首跑实测后按线上真实报错校准）。
     cases = [
-        ('baidu', {'drive': 'baidu', 'action': 'list', 'url': 'https://pan.baidu.com/s/1AbCdEf', 'cred': {}}, ['BDUSS']),
+        ('baidu', {'drive': 'baidu', 'action': 'list', 'url': 'https://pan.baidu.com/s/1AbCdEf', 'cred': {}}, ['BDUSS', '分享不存在或已取消']),
         ('quark', {'drive': 'quark', 'action': 'list', 'url': 'https://pan.quark.cn/s/abc123', 'cred': {}}, ['Cookie']),
         ('guangya', {'drive': 'guangya', 'action': 'list', 'url': 'https://www.guangyapan.com/s/abc_def', 'cred': {}}, ['获取光鸭分享令牌失败', '光鸭列目录失败', '没认出光鸭分享链接']),
         ('pan123', {'drive': 'pan123', 'action': 'list', 'url': 'https://www.123pan.com/s/AbC-123', 'cred': {}}, ['列目录失败', '没认出']),
