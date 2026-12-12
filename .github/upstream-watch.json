@@ -1,0 +1,9 @@
+{"repos":[
+ {"repo":"ByLsPro/JxPan","why":"多家网盘扫码/解析口径对照"},
+ {"repo":"OpenListTeam/OpenList","why":"各盘驱动口径对照"},
+ {"repo":"xiaoyaDev/xiaoya-alist","why":"夸克/UC Cookie 口径"},
+ {"repo":"hmjz100/LinkSwift","why":"百度转存兜底口径"},
+ {"repo":"qaiu/netdisk-fast-download","why":"网盘直链同类"},
+ {"repo":"yt-dlp/yt-dlp","why":"视频解析口径"},
+ {"repo":"jiayuxuan123/YunGet","why":"凭证加密/故障自愈借鉴来源"}
+]}

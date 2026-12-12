@@ -392,7 +392,8 @@ async function initCredStore(){
   const stateEl = $('#credStoreState');
   let migrated = 0, failed = 0;
   const fields = [...CREDS.map(c=>[credKey(c.key), v=>{ if(v) credCache[c.key]=v; }]),
-                  ['ympan_owner_pass', v=>{ ownerPassCache = v||''; }]];
+                  ['ympan_owner_pass', v=>{ ownerPassCache = v||''; }],
+                  [HIST_KEY, v=>{ try{ histCache = JSON.parse(v||'[]')||[]; }catch(e){ histCache=[]; } }]];
   for(const [storageKey, apply] of fields){
     const raw = localStorage.getItem(storageKey);
     if(!raw) continue;
@@ -476,9 +477,13 @@ const cg=$('#credGrid');
 for(const c of CREDS){
   const div=document.createElement('div');
   div.innerHTML=`<label>${c.label} <span id="vh_${c.key}" style="color:var(--ok,#2a9d5c)"></span></label>`;
-  const inp=document.createElement('input'); inp.type='text'; inp.id='cred_'+c.key; inp.placeholder=c.ph; inp.autocomplete='off';
+  const inp=document.createElement('input'); inp.type='password'; inp.id='cred_'+c.key; inp.placeholder=c.ph; inp.autocomplete='off';
+  inp.setAttribute('aria-label', c.label);
+  const eye=document.createElement('button'); eye.type='button'; eye.className='ghost'; eye.textContent='显示';
+  eye.style.cssText='margin-top:4px;padding:2px 10px;font-size:12px';
+  eye.onclick=()=>{ const show=inp.type==='password'; inp.type=show?'text':'password'; eye.textContent=show?'隐藏':'显示'; };
   inp.value=''; // 值由 initCredStore 解密后回填，避免明文/密文先闪进输入框
-  div.appendChild(inp); cg.appendChild(div);
+  div.appendChild(inp); div.appendChild(eye); cg.appendChild(div);
 }
 $('#btnSaveCred').onclick=async ()=>{
   for(const c of CREDS){ saveCredField(c.key, $('#cred_'+c.key).value.trim()); }
@@ -603,14 +608,16 @@ function noteDiag(action, errText){
 function clearDiag(){ state.diag=null; $('#btnDiag').style.display='none'; }
 $('#btnDiag').onclick=()=>{ if(!state.diag) return; const d=state.diag; copyText(`YM 网盘解析诊断\n时间：${d.t}\n网盘：${d.drive}\n动作：${d.action}\n链接：${d.url}\n错误：${d.error}\n设备：${navigator.userAgent}`,'诊断信息已复制，发给站长看就行'); };
 
-/* 解析历史：只存分享链接+提取码（不存直链，直链有时效且带令牌），存本机 localStorage */
+/* 解析历史：只存分享链接+提取码（不存直链，直链有时效且带令牌），
+   与凭证同口径本机加密保存（v1.9.18，分享链接+提取码同样是敏感信息） */
 const HIST_KEY='ympan_history';
-function loadHist(){ try{ return JSON.parse(localStorage.getItem(HIST_KEY))||[]; }catch(e){ return []; } }
+let histCache=[];
+function loadHist(){ return histCache; }
 function pushHistory(drive, url, pwd, label){
   if(!url) return;
   let h=loadHist().filter(x=>!(x.drive===drive && x.url===url));
   h.unshift({ drive, url, pwd:pwd||'', label:label||'', ts:Date.now() });
-  localStorage.setItem(HIST_KEY, JSON.stringify(h.slice(0,30)));
+  histCache=h.slice(0,30); persistLocal(HIST_KEY, JSON.stringify(histCache));
   renderHistory();
 }
 function renderHistory(){
@@ -629,7 +636,7 @@ function renderHistory(){
     box.appendChild(b);
   }
 }
-$('#btnHistClear').onclick=()=>{ localStorage.removeItem(HIST_KEY); renderHistory(); toast('历史已清空'); };
+$('#btnHistClear').onclick=()=>{ histCache=[]; persistLocal(HIST_KEY,''); renderHistory(); toast('历史已清空'); };
 
 function renderList(res){
   state.ctx=res.ctx; state.files=res.files||[];
@@ -1041,7 +1048,7 @@ $('#btnDoChangePass').onclick = async ()=>{
   toast('口令已更新'); refreshOwner();
   if(d.recovery) showRecovery(d.recovery); // 改口令已同步轮换恢复码，旧码作废，新码只显示这一次
 };
-initCredStore().then(()=>refreshOwner()).catch(()=>refreshOwner());
+initCredStore().then(()=>{ renderHistory(); refreshOwner(); }).catch(()=>refreshOwner());
 
 $('#btnHealth').onclick=async()=>{
   $('#healthGrid').innerHTML='<div class="small">自检中…</div>';
