@@ -81,6 +81,44 @@ async function reqJson(url, opts = {}) {
   try { return { resp, data: JSON.parse(text), text }; }
   catch (e) { return { resp, data: null, text }; }
 }
+/* ===== 故障自愈（v1.9.17，借 YunGet 429/503 冷却恢复 + 百度 403 自动换链思路，代码自研）=====
+   冷却恢复：上游回 429/503 时按 Retry-After（封顶 5 秒）或指数退避（0.7s→1.4s+抖动）
+   自动重试最多 2 次；Retry-After 超过 5 秒说明要冷却更久，不硬占请求等，立即把
+   冷却秒数报给用户。只给「可安全重发」的百度请求用（取页/验码/列目录/取签名/取直链，
+   重发不产生副作用）；转存/建目录/删目录这类有副作用的请求绝不自动重发，防重复转存。
+   风控类 errno（-62 验证码、31390/9013 风控）不重试——越重试风控越重，只报冷却提示。 */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function retryAfterSec(resp) {
+  const h = resp && resp.headers && resp.headers.get('retry-after');
+  if (!h) return null;
+  const n = Number(h);
+  if (Number.isFinite(n)) return Math.max(0, n);
+  const t = Date.parse(h);
+  return Number.isFinite(t) ? Math.max(0, Math.ceil((t - Date.now()) / 1000)) : null;
+}
+async function withCooldown(makeResp) {
+  let resp = await makeResp();
+  for (let i = 0; i < 2 && (resp.status === 429 || resp.status === 503); i++) {
+    const ra = retryAfterSec(resp);
+    if (ra !== null && ra > 5) break; // 要冷却太久：不占着请求等，交回上层报秒数
+    try { await resp.text(); } catch (e) {} // 排空响应体再重发
+    await sleep(ra !== null ? ra * 1000 : 700 * 2 ** i + Math.floor(Math.random() * 250));
+    resp = await makeResp();
+  }
+  return resp;
+}
+async function reqCool(url, opts = {}) { return withCooldown(() => req(url, opts)); }
+async function reqJsonCool(url, opts = {}) {
+  const resp = await withCooldown(() => req(url, opts));
+  const text = await resp.text();
+  try { return { resp, data: JSON.parse(text), text }; }
+  catch (e) { return { resp, data: null, text }; }
+}
+function coolHint(resp) {
+  if (!resp || (resp.status !== 429 && resp.status !== 503)) return '';
+  const ra = retryAfterSec(resp);
+  return `（上游限流/繁忙 HTTP ${resp.status}${ra ? `，请冷却约 ${ra} 秒` : '，请稍等片刻'}再试；本站已自动冷却重试过）`;
+}
 const form = (obj) => new URLSearchParams(obj).toString();
 function fmtErr(prefix, data, map = {}) {
   const code = data && (data.errno !== undefined ? data.errno : data.code !== undefined ? data.code : data.error_code);
@@ -130,9 +168,9 @@ const bd = {
         bdstoken: pick(/"bdstoken":"([0-9a-f]+)"/),
       };
     };
-    const page = await req(`https://pan.baidu.com/s/1${surl}`, { jar });
+    const page = await reqCool(`https://pan.baidu.com/s/1${surl}`, { jar });
     const meta = { surl, ...pickFrom(await page.text()) };
-    const v = await reqJson(`https://pan.baidu.com/share/verify?surl=${surl}&channel=chunlei&web=1&app_id=250528&clienttype=0`, {
+    const v = await reqJsonCool(`https://pan.baidu.com/share/verify?surl=${surl}&channel=chunlei&web=1&app_id=250528&clienttype=0`, {
       method: 'POST', jar,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: `https://pan.baidu.com/s/1${surl}` },
       body: form({ pwd: pwd || '', vcode: '', vcode_str: '' }),
@@ -152,7 +190,7 @@ const bd = {
     // 带提取码的分享第一次 GET 落在提码页（/share/init），落地页里没有 share_uk/bdstoken；
     // verify 通过后重取一次分享页，以第二次读到的值为准（issue #3 复现报告口径）。
     try {
-      const page2 = await req(`https://pan.baidu.com/s/1${surl}`, { jar });
+      const page2 = await reqCool(`https://pan.baidu.com/s/1${surl}`, { jar });
       const m2 = pickFrom(await page2.text());
       for (const k of ['uk', 'shareid', 'sign', 'timestamp', 'bdstoken']) if (m2[k]) meta[k] = m2[k];
     } catch (e) { /* 重取失败不致命：用第一次页面的值继续 */ }
@@ -160,7 +198,7 @@ const bd = {
     meta.jar = jar.str();
     return meta;
   },
-  async list(url, pwd, cred, env, ctx, credSrc) {
+  async list(url, pwd, cred, env, ctx, credSrc, retried403 = false) {
     let meta = ctx && ctx.shareid ? ctx : null;
     let dir = (ctx && ctx.dir) || '/';
     if (!meta) { meta = await bd.open(url, pwd, cred, env); dir = '/'; }
@@ -175,7 +213,7 @@ const bd = {
       const q = `shorturl=${meta.surl}&web=5&app_id=250528&desc=1&showempty=0&page=1&num=100&order=time`
         + (dir === '/' ? '&root=1' : `&root=0&dir=${encodeURIComponent(dir)}`)
         + `&view_mode=1&channel=chunlei&web=1&bdstoken=${meta.bdstoken || ''}&logid=&clienttype=0`;
-      r = await reqJson(`https://pan.baidu.com/share/list?${q}`, {
+      r = await reqJsonCool(`https://pan.baidu.com/share/list?${q}`, {
         jar, headers: { 'X-Requested-With': 'XMLHttpRequest', Referer: `https://pan.baidu.com/s/1${meta.surl}` },
       });
       if (!r.data || r.data.errno !== 0) {
@@ -183,11 +221,18 @@ const bd = {
         const api = `https://pan.baidu.com/share/list?app_id=250528&channel=chunlei&clienttype=0&web=1`
           + `&uk=${meta.uk}&shareid=${meta.shareid}&order=other&desc=1&showempty=0&page=1&num=100`
           + `&dir=${encodeURIComponent(dir)}&sekey=${encodeURIComponent(meta.randsk)}`;
-        const r2 = await reqJson(api, { jar, headers: { Referer: 'https://pan.baidu.com/' } });
+        const r2 = await reqJsonCool(api, { jar, headers: { Referer: 'https://pan.baidu.com/' } });
         if (r2.data && r2.data.errno === 0) r = r2;
       }
     }
-    if (!r.data || r.data.errno !== 0) throw new Error(fmtErr('列目录失败', r.data, { '-9': '目录不存在或凭证失效', '-7': '链接出错（分享不存在、已失效或已被取消）' }));
+    if (!r.data || r.data.errno !== 0) {
+      // 403 自动换会话（v1.9.17）：复用的旧 ctx（randsk/会话过期）被百度 403 时，
+      // 重新走一遍打开分享（验码拿新 randsk）再列一次；只换一次，仍失败如实报错。
+      if (r.resp && r.resp.status === 403 && ctx && ctx.shareid && !retried403 && url) {
+        return bd.list(url, pwd, cred, env, null, credSrc, true);
+      }
+      throw new Error(fmtErr('列目录失败', r.data, { '-9': '目录不存在或凭证失效', '-7': '链接出错（分享不存在、已失效或已被取消）' }) + coolHint(r.resp));
+    }
     const files = (r.data.list || []).map(f => ({
       id: String(f.fs_id), name: f.server_filename, size: f.size || 0,
       dir: f.isdir === 1 || f.isdir === '1', path: f.path,
@@ -211,16 +256,18 @@ const bd = {
     // 百度会按登录态校验 -> Auth Login Params Not Corret -> passport 无限重定向。
     // 所以先用「剥掉 BDUSS 的会话」取 sign，再去注入 BDUSS 走 sharedownload。
     let sign = ctx.sign, ts = ctx.timestamp;
-    if (!sign || !ts) {
+    const fetchSign = async () => {
       const jarAnon = new Jar(ctx.jar);
       jarAnon.map.delete('BDUSS'); jarAnon.map.delete('STOKEN');
-      const tp = await reqJson(`https://pan.baidu.com/share/tplconfig?surl=1${ctx.surl}&fields=sign,timestamp&view_mode=1&channel=chunlei&web=1&app_id=250528&bdstoken=${ctx.bdstoken || ''}&logid=&clienttype=0`, {
+      const tp = await reqJsonCool(`https://pan.baidu.com/share/tplconfig?surl=1${ctx.surl}&fields=sign,timestamp&view_mode=1&channel=chunlei&web=1&app_id=250528&bdstoken=${ctx.bdstoken || ''}&logid=&clienttype=0`, {
         jar: jarAnon, headers: { 'X-Requested-With': 'XMLHttpRequest', Referer: `https://pan.baidu.com/s/1${ctx.surl}` },
       });
       const d = (tp.data && tp.data.data) || {};
       if (d.sign) sign = d.sign;
       if (d.timestamp) ts = String(d.timestamp);
-    }
+      return tp;
+    };
+    if (!sign || !ts) await fetchSign();
     if (!sign || !ts) throw new Error('取链失败：没拿到 sign/timestamp（分享页或 tplconfig 口径又变了）');
     // BDUSS 只在这一步注入：sharedownload 需要登录态，其余请求保持匿名。
     const jar = new Jar(ctx.jar);
@@ -230,7 +277,7 @@ const bd = {
     const dlHeaders = { 'User-Agent': 'netdisk;P2SP;2.2.60.26', Cookie: `BDUSS=${bduss}` };
     // 实测口径（2026-11）：clienttype=0、encrypt=0、不带 path_list、不带 type=nolimit；
     // 带 encrypt=1 或 path_list 一律 errno 118。
-    const r = await reqJson(`https://pan.baidu.com/api/sharedownload?app_id=250528&channel=chunlei&clienttype=0&web=1&sign=${encodeURIComponent(sign)}&timestamp=${ts}`, {
+    const attemptDownload = () => reqJsonCool(`https://pan.baidu.com/api/sharedownload?app_id=250528&channel=chunlei&clienttype=0&web=1&sign=${encodeURIComponent(sign)}&timestamp=${ts}`, {
       method: 'POST', jar,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: 'https://pan.baidu.com/' },
       body: form({
@@ -238,10 +285,20 @@ const bd = {
         fid_list: `[${file.id}]`, primaryid: ctx.shareid, uk: ctx.uk, product: 'share',
       }),
     });
+    let r = await attemptDownload();
+    let reSigned = false;
+    // 403 自动换链（v1.9.17）：直链请求被 403、或签名过期（errno -21）时，
+    // 多半是 ctx 里缓存的 sign/timestamp 已失效——强制去 tplconfig 换一份新签名
+    // 再取一次链；只换一次。118/113（新版校验）不走这里，仍走下面的转存兜底。
+    if ((r.resp && r.resp.status === 403) || (r.data && Number(r.data.errno) === -21)) {
+      const oldSign = sign;
+      await fetchSign();
+      if (sign && sign !== oldSign) { r = await attemptDownload(); reSigned = true; }
+    }
     if (r.data && r.data.errno === 0 && Array.isArray(r.data.list) && r.data.list[0] && r.data.list[0].dlink) {
       return {
         url: r.data.list[0].dlink, name: file.name, headers: dlHeaders,
-        note: '百度直链必须带下面的 UA 和 BDUSS Cookie 才能下载：复制到 1DM+/ADM 时把请求头一起填上，或用 aria2 命令。链接约 8 小时有效。注意：若本次用的是部署者在环境变量里配的兜底凭证，出于防泄露，响应里不会下发该 Cookie（请求头区不会显示 Cookie 一项），这类部署的直链请用你自己填的凭证重新解析后再下载。',
+        note: (reSigned ? '（直链请求曾被拒，已自动换新签名重试成功。）' : '') + '百度直链必须带下面的 UA 和 BDUSS Cookie 才能下载：复制到 1DM+/ADM 时把请求头一起填上，或用 aria2 命令。链接约 8 小时有效。注意：若本次用的是部署者在环境变量里配的兜底凭证，出于防泄露，响应里不会下发该 Cookie（请求头区不会显示 Cookie 一项），这类部署的直链请用你自己填的凭证重新解析后再下载。',
       };
     }
     // 主路没拿到明文链接（改版后 sharedownload 可能回加密串——list 是字符串——
@@ -251,7 +308,7 @@ const bd = {
       '8001': '需要先转存才能下载（文件受限）', '31390': '触发百度风控，请稍后再试',
       '-21': '签名过期，请重新解析一次',
       '118': '分享页校验未过（百度新版校验）', '113': '签名校验未过（百度新版校验）',
-    });
+    }) + coolHint(r.resp);
     // env 兜底凭证是部署者的账号：转存等于把文件塞进部署者网盘，绝不允许。
     if (credSrc && credSrc.bduss === 'env') {
       throw new Error(firstErr + '。本站当前用的是部署者兜底凭证，无法走转存兜底，请在「凭证」里填你自己的 BDUSS 后重试');

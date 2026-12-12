@@ -51,7 +51,7 @@
 
 | 盘 | 关键端点 | 凭证 | 常见故障签名 → 处理 |
 |---|---|---|---|
-| 百度 baidu | 分享页 HTML（sign/timestamp/shareid）→ `share/verify` → `share/list` → `api/sharedownload` | BDUSS | verify -12 = 页面校验没过（先 GET 分享页拿 PANPSC，本代码已做）；9013 = 当日风控量上限，等次日 |
+| 百度 baidu | 分享页 HTML（sign/timestamp/shareid）→ `share/verify` → `share/list` → `api/sharedownload` | BDUSS | verify -12 = 页面校验没过（先 GET 分享页拿 PANPSC，本代码已做）；9013 = 当日风控量上限，等次日；HTTP 429/503 = 限流/繁忙，代码已按 Retry-After 冷却自动重试（封顶 5 秒×2 次，超了报秒数给用户）；sharedownload 403 / errno -21 = 签名失效，代码已自动换新签名重试一次；列目录 403（旧会话）= 自动重新打开分享再列一次。风控类（-62/31390/9013）绝不自动重试 |
 | 阿里 aliyun | `v2/share_link/get_share_token` → `adrive/v2/file/list_by_share` → `v2/file/get_share_link_download_url` | 可匿名；Authorization 更稳 | token 失败多为提取码错或分享取消 |
 | 夸克 quark | `drive-pc.quark.cn/1/clouddrive`：`share/sharepage/token` → `share/sharepage/detail` → `file/download`（游客→直取→转存三路线） | 整段 Cookie（`__puus` 会轮换，响应回写 credUpdate） | 41007 = 提取码错；**23018 = 大小限制：先查 file/download 有没有带官方 PC 客户端 UA**（网页 UA 恒被限，见暗病 ⑧）；转存须轮询 task 到 status==2、取链只带 fids |
 | UC uc | 同夸克，host 换 `pc-api.uc.cn`、pr=UCBrowser | 整段 Cookie | 同夸克 |

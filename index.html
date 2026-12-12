@@ -113,13 +113,18 @@ ol.howto li{margin:3px 0}
 </section>
 
 <section class="card" id="cCred">
-  <h2>② 我的凭证 <span class="badge ok">只存本机浏览器</span></h2>
-  <div class="small">凭证只保存在你这台设备的浏览器里，每次解析随请求发给本站函数调用官方接口，用完不落盘、不进服务器存储。哪家填哪家，不填的盘解析时会提示你。失效时重新粘一次即可；夸克/UC 的 Cookie 轮换会自动回写更新。</div>
+  <h2>② 我的凭证 <span class="badge ok">本机加密保存</span></h2>
+  <div class="small">凭证只保存在你这台设备的浏览器里，并用本机浏览器保管的设备密钥加密后再存（v1.9.17 起，旧明文会自动迁移）；每次解析随请求发给本站函数调用官方接口，用完不落盘、不进服务器存储。哪家填哪家，不填的盘解析时会提示你。失效时重新粘一次即可；夸克/UC 的 Cookie 轮换会自动回写更新。</div>
   <div class="credgrid" id="credGrid" style="margin-top:10px"></div>
   <div class="row" style="margin-top:10px">
     <button class="ghost" id="btnSaveCred">保存凭证</button>
     <button class="ghost" id="btnClearCred">清空全部</button>
+    <button class="ghost" id="btnExportCred">口令加密导出备份</button>
+    <button class="ghost" id="btnImportCred">导入备份</button>
+    <input type="file" id="credBackupFile" accept=".json,application/json" style="display:none">
   </div>
+  <div class="small" id="credStoreState" style="margin-top:6px">本机加密存储初始化中…</div>
+  <div class="small" style="margin-top:2px">换手机/清浏览器前，先「口令加密导出备份」存一份文件（口令自己设、至少 8 位，忘口令备份打不开、本站也找不回；备份不含站长保险箱口令）。本机加密防的是别人拷走浏览器存储数据单独看；这台设备解锁状态下打开本站仍能正常用，所以设备本身要保管好。</div>
   <div style="margin-top:14px;border-top:1px dashed var(--line);padding-top:12px">
     <div style="font-size:14px;margin-bottom:6px">扫码登录 <span class="badge ok">免找 Cookie</span></div>
     <div class="small">不用电脑、不用挖 Cookie：用对应 App 扫码即可。登录凭证只回你这台浏览器、自动填进上面的表格（保险箱解锁时还会自动同步）。扫完记得马上在扫码端点「确认登录」。123 点下面的扫码登录（推荐，与 123 官网登录页同款通道，123 App 扫一扫或微信扫均可；App 扫不需要绑微信，站长本人已真扫成功，微信扫需账号绑过微信、没绑的用 App 扫）；迅雷点扫码登录（与迅雷官网登录页同款通道，用手机迅雷 App 扫）。</div>
@@ -320,8 +325,141 @@ function msg(kind, text){ const el=$('#parseMsg'); el.className='msg '+(kind||''
 function esc(s){ return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 function fmtSize(n){ if(!n) return '—'; const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<4){n/=1024;i++} return n.toFixed(n>=100?0:n>=10?1:2)+' '+u[i]; }
 function credKey(k){ return 'ympan_cred_'+k; }
-function loadCreds(){ const o={}; for(const c of CREDS){ const v=localStorage.getItem(credKey(c.key)); if(v) o[c.key]=v; } return o; }
-function saveCredField(k,v){ if(v) localStorage.setItem(credKey(k), v); else localStorage.removeItem(credKey(k)); }
+/* ===== 本机凭证加密存储（v1.9.17，借 YunGet「凭证加密存储+口令导出备份」思路，代码自研）=====
+   设备密钥：WebCrypto AES-256-GCM、不可导出，存 IndexedDB（浏览器保管，页面 JS 拿不到密钥原文）；
+   localStorage 里只留密文 enc:v1:<base64(iv||密文)>。旧版明文首次打开自动迁移成密文。
+   边界说清：这防「拷走 localStorage 单独看」；同源页面脚本/解锁中的设备仍可正常解密使用，
+   不是口令锁。浏览器不支持 WebCrypto/IndexedDB 时回落明文并在界面明示，绝不假装加密。
+   明文只活在内存缓存 credCache / ownerPassCache 里，loadCreds 等同步调用方不用改。 */
+const credCache = {};
+let ownerPassCache = '';
+let deviceKey = null;
+const persistSeq = {};
+const b64enc = (buf)=>{ const u=new Uint8Array(buf); let t=''; for(let i=0;i<u.length;i+=8192) t+=String.fromCharCode(...u.subarray(i,i+8192)); return btoa(t); };
+const b64dec = (str)=>Uint8Array.from(atob(str), ch=>ch.charCodeAt(0));
+function idbKeyStore(mode, fn){
+  return new Promise((resolve,reject)=>{
+    const open = indexedDB.open('ympan-secure', 1);
+    open.onupgradeneeded = ()=>{ open.result.createObjectStore('keys'); };
+    open.onerror = ()=>reject(open.error);
+    open.onsuccess = ()=>{
+      const db = open.result;
+      const tx = db.transaction('keys', mode);
+      const req = fn(tx.objectStore('keys'));
+      req.onsuccess = ()=>{ resolve(req.result); db.close(); };
+      req.onerror = ()=>{ reject(req.error); db.close(); };
+    };
+  });
+}
+async function getDeviceKey(){
+  if(deviceKey) return deviceKey;
+  if(!window.crypto?.subtle || !window.indexedDB) return null;
+  let k = await idbKeyStore('readonly', st=>st.get('device-key-v1'));
+  if(!k){
+    k = await crypto.subtle.generateKey({ name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']);
+    await idbKeyStore('readwrite', st=>st.put(k, 'device-key-v1'));
+  }
+  deviceKey = k;
+  return k;
+}
+async function encryptLocal(plain){
+  const k = await getDeviceKey();
+  if(!k) return plain; // 不支持加密的浏览器：明文回落，界面状态行会明示
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name:'AES-GCM', iv }, k, new TextEncoder().encode(plain));
+  const out = new Uint8Array(12 + ct.byteLength); out.set(iv); out.set(new Uint8Array(ct), 12);
+  return 'enc:v1:' + b64enc(out.buffer);
+}
+async function decryptLocal(raw){
+  if(!raw || !raw.startsWith('enc:v1:')) return raw || '';
+  const k = await getDeviceKey();
+  if(!k) throw new Error('本机加密不可用，解不开已存凭证');
+  const bytes = b64dec(raw.slice(7));
+  const pt = await crypto.subtle.decrypt({ name:'AES-GCM', iv:bytes.subarray(0,12) }, k, bytes.subarray(12));
+  return new TextDecoder().decode(pt);
+}
+function persistLocal(storageKey, plain){
+  const seq = (persistSeq[storageKey] = (persistSeq[storageKey]||0) + 1);
+  if(!plain){ localStorage.removeItem(storageKey); return; }
+  encryptLocal(plain).then(v=>{ if(persistSeq[storageKey]===seq) localStorage.setItem(storageKey, v); })
+    .catch(()=>{ if(persistSeq[storageKey]===seq) localStorage.setItem(storageKey, plain); });
+}
+function loadCreds(){ const o={}; for(const c of CREDS){ if(credCache[c.key]) o[c.key]=credCache[c.key]; } return o; }
+function saveCredField(k,v){ if(v) credCache[k]=v; else delete credCache[k]; persistLocal(credKey(k), v||''); }
+function getOwnerPass(){ return ownerPassCache; }
+function setOwnerPass(v){ ownerPassCache = v||''; persistLocal('ympan_owner_pass', ownerPassCache); }
+async function initCredStore(){
+  const stateEl = $('#credStoreState');
+  let migrated = 0, failed = 0;
+  const fields = [...CREDS.map(c=>[credKey(c.key), v=>{ if(v) credCache[c.key]=v; }]),
+                  ['ympan_owner_pass', v=>{ ownerPassCache = v||''; }]];
+  for(const [storageKey, apply] of fields){
+    const raw = localStorage.getItem(storageKey);
+    if(!raw) continue;
+    try{
+      const plain = await decryptLocal(raw);
+      apply(plain);
+      if(!raw.startsWith('enc:v1:')){ migrated++; persistLocal(storageKey, plain); }
+    }catch(e){ failed++; /* 解不开（设备密钥丢了/数据损坏）：不覆盖原文，等用户重填或导入备份 */ }
+  }
+  for(const c of CREDS){ const inp=$('#cred_'+c.key); if(inp) inp.value = credCache[c.key]||''; }
+  let encOk = false;
+  try{ encOk = !!(await getDeviceKey()); }catch(e){}
+  if(stateEl) stateEl.textContent = encOk
+    ? '🔒 本机加密已开启：凭证在浏览器存储里是密文' + (migrated ? `（刚把 ${migrated} 项旧明文迁移为密文）` : '') + (failed ? `；⚠️ ${failed} 项旧凭证解不开（设备密钥可能被清），请重新填写或导入备份` : '')
+    : '⚠️ 这个浏览器不支持本机加密（WebCrypto/IndexedDB 不可用），凭证只能明文存本机；建议换现代浏览器，或用口令加密备份保管。';
+}
+/* 口令加密导出/导入备份：PBKDF2-SHA256（31 万轮）派生 AES-256-GCM 密钥，文件可存网盘/备忘录 */
+async function backupKey(pass, salt){
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name:'PBKDF2', salt, iterations:310000, hash:'SHA-256' }, base,
+    { name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']);
+}
+async function exportCredBackup(){
+  const creds = loadCreds();
+  if(!Object.keys(creds).length) return toast('还没有已保存的凭证，先填好保存再导出');
+  if(!window.crypto?.subtle) return toast('这个浏览器不支持加密导出');
+  const pass = prompt('给备份文件设一个口令（至少 8 位，导入时要输同一个；忘了打不开）');
+  if(pass === null) return;
+  if(pass.length < 8) return toast('口令至少 8 位');
+  if(prompt('再输一次确认口令') !== pass) return toast('两次口令不一致，已取消导出');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await backupKey(pass, salt);
+  const plain = JSON.stringify({ app:'ym-pan-cred-backup', v:1, exportedAt:new Date().toISOString(), creds });
+  const ct = await crypto.subtle.encrypt({ name:'AES-GCM', iv }, key, new TextEncoder().encode(plain));
+  const file = { format:'ym-pan-cred-backup', v:1, kdf:{ name:'PBKDF2-SHA256', iterations:310000, salt:b64enc(salt.buffer) },
+                 cipher:{ name:'AES-256-GCM', iv:b64enc(iv.buffer), data:b64enc(ct) } };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type:'application/json' }));
+  a.download = 'ym-pan-credentials-backup.json';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 5000);
+  toast('备份已导出，口令记牢（文件里没有明文凭证）');
+}
+async function importCredBackup(fileObj){
+  if(!window.crypto?.subtle) return toast('这个浏览器不支持加密导入');
+  let file;
+  try{ file = JSON.parse(await fileObj.text()); }catch(e){ return toast('这不是有效的备份文件'); }
+  if(!file || file.format !== 'ym-pan-cred-backup' || !file.kdf || !file.cipher) return toast('这不是 ym-pan 凭证备份文件');
+  const pass = prompt('输入导出时设的备份口令');
+  if(pass === null) return;
+  let data;
+  try{
+    const key = await backupKey(pass, b64dec(file.kdf.salt));
+    const pt = await crypto.subtle.decrypt({ name:'AES-GCM', iv:b64dec(file.cipher.iv) }, key, b64dec(file.cipher.data));
+    data = JSON.parse(new TextDecoder().decode(pt));
+  }catch(e){ return toast('口令不对或备份文件已损坏，导入取消（现有凭证没动）'); }
+  if(!data || data.app !== 'ym-pan-cred-backup' || !data.creds) return toast('备份内容不合法，导入取消');
+  let n = 0;
+  for(const c of CREDS){ // 只认本站已知的凭证字段，备份里塞的陌生字段一律不收
+    const v = data.creds[c.key];
+    if(typeof v === 'string' && v){ saveCredField(c.key, v); const inp=$('#cred_'+c.key); if(inp) inp.value=v; n++; }
+  }
+  if(!n) return toast('备份里没有可导入的凭证');
+  if(getOwnerPass()){ const vn = await vaultSaveAll(true); if(vn>0){ toast(`已导入 ${n} 项凭证，并同步到保险箱（${vn} 家）`); refreshOwner(); return; } }
+  toast(`已导入 ${n} 项凭证（本机加密保存）`);
+}
 
 /* drive chips */
 const dw=$('#drives');
@@ -339,12 +477,12 @@ for(const c of CREDS){
   const div=document.createElement('div');
   div.innerHTML=`<label>${c.label} <span id="vh_${c.key}" style="color:var(--ok,#2a9d5c)"></span></label>`;
   const inp=document.createElement('input'); inp.type='text'; inp.id='cred_'+c.key; inp.placeholder=c.ph; inp.autocomplete='off';
-  inp.value=localStorage.getItem(credKey(c.key))||'';
+  inp.value=''; // 值由 initCredStore 解密后回填，避免明文/密文先闪进输入框
   div.appendChild(inp); cg.appendChild(div);
 }
 $('#btnSaveCred').onclick=async ()=>{
   for(const c of CREDS){ saveCredField(c.key, $('#cred_'+c.key).value.trim()); }
-  if(localStorage.getItem('ympan_owner_pass')){
+  if(getOwnerPass()){
     const n = await vaultSaveAll(true);
     toast(n > 0 ? `凭证已保存，并同步到保险箱（${n} 家）` : '凭证已保存在本机浏览器');
     refreshOwner();
@@ -352,7 +490,10 @@ $('#btnSaveCred').onclick=async ()=>{
     toast('凭证已保存在本机浏览器');
   }
 };
-$('#btnClearCred').onclick=()=>{ for(const c of CREDS){ localStorage.removeItem(credKey(c.key)); $('#cred_'+c.key).value=''; } toast('已清空'); };
+$('#btnClearCred').onclick=()=>{ for(const c of CREDS){ saveCredField(c.key,''); $('#cred_'+c.key).value=''; } toast('已清空'); };
+$('#btnExportCred').onclick=()=>exportCredBackup().catch(e=>toast('导出失败：'+e.message));
+$('#btnImportCred').onclick=()=>$('#credBackupFile').click();
+$('#credBackupFile').onchange=(e)=>{ const f=e.target.files[0]; e.target.value=''; if(f) importCredBackup(f).catch(err=>toast('导入失败：'+err.message)); };
 
 function extractFromText(t){
   const urlM = t.match(/https?:\/\/[^\s，。；、）)】]+/);
@@ -365,7 +506,7 @@ function extractFromText(t){
 
 async function api(payload){
   const headers = {'Content-Type':'application/json'};
-  const op = localStorage.getItem('ympan_owner_pass');
+  const op = getOwnerPass();
   if(op) headers['x-owner-pass'] = op;
   const r = await fetch('/api/parse', { method:'POST', headers, body: JSON.stringify(payload) });
   return r.json();
@@ -377,7 +518,7 @@ async function ownerApi(payload){
 
 function applyCredUpdate(drive, upd){
   if(!upd) return;
-  const op = localStorage.getItem('ympan_owner_pass');
+  const op = getOwnerPass();
   if(upd.fields){
     // v1.9.2：续期字段先合并，再一次性写保险箱。此前逐字段各发一次 vault 请求，
     // 配合后端整份覆盖会把先写的字段冲掉（阿里 aliAuth/aliRefresh 只剩一个）；
@@ -706,7 +847,7 @@ async function fillCredsAndVault(creds){
     saveCredField(k, v);
   }
   let extra = '';
-  if(localStorage.getItem('ympan_owner_pass')){
+  if(getOwnerPass()){
     const n = await vaultSaveAll(true);
     if(n > 0) extra = '，并已同步进保险箱';
     refreshOwner();
@@ -777,10 +918,10 @@ async function refreshOwner(){
     const r = await fetch('/api/owner?action=status'); const d = await r.json();
     if(!d.ok) { $('#ownerState').textContent='不可用'; return; }
     // status 现在只回最小集（hasPass/setupOpen）；保险箱清单改走 verify（验口令成功后才回）
-    let unlocked = !!localStorage.getItem('ympan_owner_pass');
+    let unlocked = !!getOwnerPass();
     let vaulted = [], quarkBound = false;
     if(d.hasPass && unlocked){
-      const vd = await ownerApi({ action:'verify', pass: localStorage.getItem('ympan_owner_pass') });
+      const vd = await ownerApi({ action:'verify', pass: getOwnerPass() });
       if(vd.ok){ vaulted = vd.vaulted || []; quarkBound = !!vd.quarkBound; }
       else { unlocked = false; } // 本设备存的口令已失效（在别处改过口令）：按未解锁显示，等重新输入
     }
@@ -805,7 +946,7 @@ async function refreshOwner(){
       $('#ownerVaultInfo').innerHTML = info;
       markVaultStates(vaulted);
       document.querySelectorAll('[data-unvault]').forEach(a=>{ a.onclick = async ()=>{
-        const op = localStorage.getItem('ympan_owner_pass');
+        const op = getOwnerPass();
         if(!op) return toast('先解锁再清除');
         await ownerApi({ action:'unvault', pass:op, drive:a.dataset.unvault });
         toast('已清除'); refreshOwner();
@@ -824,7 +965,7 @@ $('#btnSetPass').onclick = async ()=>{
   if(p.length < 6) return toast('口令至少 6 位');
   const d = await ownerApi({ action:'setpass', pass:p });
   if(!d.ok) return toast(d.error || '设置失败');
-  localStorage.setItem('ympan_owner_pass', p);
+  setOwnerPass(p);
   toast(d.reset ? '口令已重置，保险箱已清空，请重新存凭证' : '口令已设置，本设备已解锁');
   showRecovery(d.recovery);
   refreshOwner();
@@ -837,13 +978,13 @@ $('#btnDoRecoveryReset').onclick = async ()=>{
   if(np.length < 6) return toast('新口令至少 6 位');
   const d = await ownerApi({ action:'setpass', pass:np, recovery:rec });
   if(!d.ok) return toast(d.error || '重置失败');
-  localStorage.setItem('ympan_owner_pass', np);
+  setOwnerPass(np);
   toast('口令已重置，保险箱已清空，请重新存凭证');
   showRecovery(d.recovery);
   refreshOwner();
 };
 $('#btnRegenRecovery').onclick = async ()=>{
-  const op = localStorage.getItem('ympan_owner_pass');
+  const op = getOwnerPass();
   if(!op) return toast('先解锁再重新生成');
   const d = await ownerApi({ action:'regen-recovery', pass:op });
   if(!d.ok) return toast(d.error || '生成失败');
@@ -855,13 +996,13 @@ $('#btnUnlock').onclick = async ()=>{
   if(!p) return toast('先输入口令');
   const d = await ownerApi({ action:'verify', pass:p });
   if(!d.ok) return toast('口令不正确');
-  localStorage.setItem('ympan_owner_pass', p);
+  setOwnerPass(p);
   toast('已解锁，本设备解析自动免填');
   refreshOwner();
 };
-$('#btnLock').onclick = ()=>{ localStorage.removeItem('ympan_owner_pass'); toast('已锁定'); refreshOwner(); };
+$('#btnLock').onclick = ()=>{ setOwnerPass(''); toast('已锁定'); refreshOwner(); };
 async function vaultSaveAll(silent){
-  const op = localStorage.getItem('ympan_owner_pass');
+  const op = getOwnerPass();
   if(!op){ if(!silent) toast('先解锁再存'); return 0; }
   const byDrive = {};
   for(const c of CREDS){
@@ -890,17 +1031,17 @@ $('#btnVaultSave').onclick = async ()=>{
 };
 $('#btnChangePass').onclick = ()=>{ const r=$('#ownerChangeRow'); r.style.display = r.style.display==='none' ? 'flex' : 'none'; };
 $('#btnDoChangePass').onclick = async ()=>{
-  const op = localStorage.getItem('ympan_owner_pass');
+  const op = getOwnerPass();
   if(!op) return toast('先解锁');
   const np = $('#inChangePass').value.trim();
   if(np.length < 6) return toast('新口令至少 6 位');
   const d = await ownerApi({ action:'changepass', pass:op, newPass:np });
   if(!d.ok) return toast(d.error || '改口令失败');
-  localStorage.setItem('ympan_owner_pass', np);
+  setOwnerPass(np);
   toast('口令已更新'); refreshOwner();
   if(d.recovery) showRecovery(d.recovery); // 改口令已同步轮换恢复码，旧码作废，新码只显示这一次
 };
-refreshOwner();
+initCredStore().then(()=>refreshOwner()).catch(()=>refreshOwner());
 
 $('#btnHealth').onclick=async()=>{
   $('#healthGrid').innerHTML='<div class="small">自检中…</div>';

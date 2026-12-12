@@ -6,10 +6,17 @@ const J = (obj, headers = {}) => new Response(JSON.stringify(obj), { status: 200
 const T = (txt, headers = {}) => new Response(txt, { status: 200, headers });
 
 let transferCalls = 0;
+let coolListCalls = 0, dl403Calls = 0, tplCalls = 0;
 globalThis.fetch = async (url, opts = {}) => {
   const u = String(url);
   if (/pan\.baidu\.com\/s\/1/.test(u)) return T('<html>{"share_uk":12345,"shareid":6789,"sign":"SGN","timestamp":1700000000}</html>', { 'set-cookie': 'PANPSC=xyz; path=/' });
   if (u.includes('share/verify')) return J({ errno: 0 }, { 'set-cookie': 'BDCLND=abc%3D; path=/' });
+  if (u.includes('pan.baidu.com/share/list') && u.includes('shorturl=Cool429x')) {
+    coolListCalls++;
+    if (coolListCalls === 1) return new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
+    return J({ errno: 0, list: [{ fs_id: 111, server_filename: 'a.zip', size: 2048, isdir: 0, path: '/a.zip' }] });
+  }
+  if (u.includes('share/tplconfig')) { tplCalls++; return J({ errno: 0, data: { sign: 'SGN2', timestamp: 1700000001 } }); }
   if (u.includes('pan.baidu.com/share/list')) return J({ errno: 0, list: [
     { fs_id: 111, server_filename: 'a.zip', size: 2048, isdir: 0, path: '/a.zip' },
     { fs_id: 112, server_filename: 'dir1', size: 0, isdir: 1, path: '/dir1' },
@@ -17,6 +24,13 @@ globalThis.fetch = async (url, opts = {}) => {
   if (u.includes('api/sharedownload')) {
     // fs_id 113 模拟改版后的加密响应（list 是字符串不是数组）→ 应走转存兜底
     if (String(opts.body || '').includes('113')) return J({ errno: 0, list: 'ENCRYPTED_LIST_STRING' });
+    // fs_id 114：第一次 sharedownload 回 403（旧签名被拒），换新签名后应成功（v1.9.17 自动换链）
+    if (String(opts.body || '').includes('114')) {
+      dl403Calls++;
+      if (dl403Calls === 1) return new Response('forbidden', { status: 403 });
+      if (!u.includes('sign=SGN2')) return J({ errno: -21 });
+      return J({ errno: 0, list: [{ dlink: 'https://d.pcs.example/resigned.zip' }] });
+    }
     return J({ errno: 0, list: [{ dlink: 'https://d.pcs.example/a.zip?x=1' }] });
   }
   if (u.includes('share/transfer')) { transferCalls++; return J({ errno: 0, extra: { list: [{ from_fs_id: 113, to_fs_id: 999001 }] } }); }
@@ -85,6 +99,11 @@ let d = await call({ drive: 'baidu', action: 'download', cred: { bduss: 'TESTBDU
 chk('baidu dlink', d.ok && d.url.includes('d.pcs.example') && /BDUSS=TESTBDUSS/.test(d.headers.Cookie));
 let d2 = await call({ drive: 'baidu', action: 'download', cred: { bduss: 'TESTBDUSS' }, ctx: r.ctx, file: { id: '113', name: 'big.mkv' } });
 chk('baidu 加密响应走转存兜底', d2.ok && d2.url.includes('big.mkv') && transferCalls === 1 && /转存/.test(d2.note || ''), JSON.stringify(d2).slice(0, 220));
+// v1.9.17 故障自愈：429 冷却后自动重试列目录；403 自动换新签名取链（不走转存）
+r = await call({ drive: 'baidu', action: 'list', url: 'https://pan.baidu.com/s/1Cool429x', pwd: '1234', cred: {} });
+chk('baidu 429 冷却重试成功', r.ok && r.files.length === 1 && coolListCalls === 2, JSON.stringify(r).slice(0, 200));
+let d403 = await call({ drive: 'baidu', action: 'download', cred: { bduss: 'TESTBDUSS' }, ctx: { shareid: '6789', uk: '12345', surl: 'AbCdEfGh', randsk: 'abc=', sekey: 'abc%3D', jar: 'BDCLND=abc%3D', sign: 'SGN', timestamp: '1700000000', bdstoken: '' }, file: { id: '114', name: 'resigned.zip' } });
+chk('baidu 403 自动换签名取链', d403.ok && d403.url.includes('resigned.zip') && dl403Calls === 2 && tplCalls >= 1 && transferCalls === 1, JSON.stringify(d403).slice(0, 220));
 const envCtx = { shareid: '6789', uk: '12345', surl: 'AbCdEfGh', randsk: 'abc=', jar: 'BDUSS=ENVBDUSS; BDCLND=abc%3D', sign: 'SGN', timestamp: '1700000000', bdstoken: '' };
 let d3 = await call({ drive: 'baidu', action: 'download', cred: {}, ctx: envCtx, file: { id: '113', name: 'big.mkv' } }, 'POST', { BDUSS: 'ENVBDUSS' });
 chk('baidu env 兜底凭证不转存', !d3.ok && transferCalls === 1 && /兜底凭证/.test(d3.error || ''), JSON.stringify(d3).slice(0, 220));
