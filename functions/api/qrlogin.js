@@ -431,6 +431,16 @@ function safeCtyunReferer(raw) {
   } catch { /* 落常量 */ }
   return CTYUN_LOGIN_PAGE;
 }
+// 天翼扫码 start 同 parse.js 口径：15 秒超时 + 中断重试一次，仍超时报中文。
+async function fetchCt(url, opts = {}) {
+  for (let i = 0; i < 2; i++) {
+    try { return await fetchT(url, opts, 15000); }
+    catch (e) {
+      if (i === 0) { await new Promise(r => setTimeout(r, 800)); continue; }
+      throw new Error('天翼扫码登录接口超时（上游慢或抖动），请稍后再试');
+    }
+  }
+}
 const ctyun = {
   async start() {
     let cloud = '', cloudDom = '', openE = '', loginPageUrl = 'https://open.e.189.cn/api/logbox/separate/web/index.html?appId=8025431004';
@@ -438,7 +448,7 @@ const ctyun = {
     let cur = `https://cloud.189.cn/api/portal/unifyLoginForPC.action?appId=8025431004&clientType=10020&returnURL=${encodeURIComponent('https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html')}&timeStamp=${now()}`;
     for (let hop = 0; hop < 5; hop++) {
       const host = new URL(cur).hostname;
-      const resp = await fetchT(cur, { headers: { 'User-Agent': C189_UA, Accept: 'text/html,application/xhtml+xml', 'Accept-Language': 'zh-CN,zh;q=0.9', ...(host.includes('open.e.189.cn') ? (openE ? { Cookie: openE } : {}) : (cloudDom ? { Cookie: cloudDom } : {})) }, redirect: 'manual' });
+      const resp = await fetchCt(cur, { headers: { 'User-Agent': C189_UA, Accept: 'text/html,application/xhtml+xml', 'Accept-Language': 'zh-CN,zh;q=0.9', ...(host.includes('open.e.189.cn') ? (openE ? { Cookie: openE } : {}) : (cloudDom ? { Cookie: cloudDom } : {})) }, redirect: 'manual' });
       const cs = cookieStr(parseCookies(resp));
       if (cs) {
         cloud = mergeCookieStr(cloud, cs);
@@ -456,7 +466,7 @@ const ctyun = {
     paramId = (html.match(/paramId\s*=\s*"([^"]*)"/i) || [])[1] || '';
     if (!lt) { // 方式2：直达 logbox 页，从跳转参数里取
       const alt = 'https://open.e.189.cn/api/logbox/separate/web/index.html?appId=8025431004';
-      const r1 = await fetchT(alt, { headers: { 'User-Agent': C189_UA, Accept: 'text/html' }, redirect: 'manual' });
+      const r1 = await fetchCt(alt, { headers: { 'User-Agent': C189_UA, Accept: 'text/html' }, redirect: 'manual' });
       const cs = cookieStr(parseCookies(r1));
       if (cs) { cloud = mergeCookieStr(cloud, cs); openE = mergeCookieStr(openE, cs); }
       const loc = r1.headers.get('location');
@@ -470,7 +480,7 @@ const ctyun = {
     if (lt) uh.lt = lt;
     if (reqId) uh.reqid = reqId;
     if (openE) uh.Cookie = openE;
-    const uj = await (await fetchT('https://open.e.189.cn/api/logbox/oauth2/getUUID.do', { method: 'POST', headers: uh, body: 'appId=8025431004' })).json().catch(() => null);
+    const uj = await (await fetchCt('https://open.e.189.cn/api/logbox/oauth2/getUUID.do', { method: 'POST', headers: uh, body: 'appId=8025431004' })).json().catch(() => null);
     if (!uj || !uj.uuid) throw new Error('天翼二维码获取失败：' + JSON.stringify(uj).slice(0, 140));
     // 官方页的码是 image.do 出的一张图（uuid 传 encodeuuid），不是把 uuid 文本画成码（2026-11-10 对照官方页 App.js 实证）
     const qrImg = `https://open.e.189.cn/api/logbox/oauth2/image.do?uuid=${uj.encodeuuid || encodeURIComponent(uj.uuid)}&REQID=${encodeURIComponent(reqId)}`;
