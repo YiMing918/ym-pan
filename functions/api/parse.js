@@ -862,6 +862,18 @@ function ctParse(text) {
   const fixed = t.replace(/"(id|fileId|parentId|shareId)":"?(\d{15,})"?/g, '"$1":"$2"');
   return JSON.parse(fixed);
 }
+// 天翼接口经 CF 边缘偶发挂起（2026-12-16 巡检：health/列目录/扫码三路同时超时，
+// 数小时后自愈，属上游抖动）：幂等 GET 改 15 秒超时 + 中断后隔 0.8 秒重试一次，
+// 仍超时报中文人话，不再把英文 AbortError 原样抛给用户/巡检。
+async function ctReq(url, opts = {}, label = '天翼列目录失败') {
+  for (let i = 0; i < 2; i++) {
+    try { return await req(url, { ...opts, timeout: 15000 }); }
+    catch (e) {
+      if (i === 0) { await sleep(800); continue; }
+      throw new Error(`${label}：接口超时（天翼上游慢或抖动），请稍后再试`);
+    }
+  }
+}
 const ctyun = {
   code(url) {
     const m = url.match(/[?&]code=([A-Za-z0-9]+)/) || url.match(/cloud\.189\.cn\/t\/([A-Za-z0-9]+)/) || url.match(/cloud\.189\.cn\/web\/share\?code=([A-Za-z0-9]+)/);
@@ -879,7 +891,7 @@ const ctyun = {
     if (!ctx || !ctx.dir) {
       if (accessCode) {
         try {
-          const chk = await req(`https://cloud.189.cn/api/open/share/checkAccessCode.action?shareCode=${encodeURIComponent(code)}&accessCode=${encodeURIComponent(accessCode)}`, { headers: { Accept: 'application/json;charset=UTF-8', Referer: 'https://cloud.189.cn/web/main/' } });
+          const chk = await ctReq(`https://cloud.189.cn/api/open/share/checkAccessCode.action?shareCode=${encodeURIComponent(code)}&accessCode=${encodeURIComponent(accessCode)}`, { headers: { Accept: 'application/json;charset=UTF-8', Referer: 'https://cloud.189.cn/web/main/' } });
           const cd = ctParse(await chk.text());
           if (cd && cd.shareId) shareId = String(cd.shareId);
         } catch { /* 验码失败不致命，下一步签名接口会再判 */ }
@@ -887,7 +899,7 @@ const ctyun = {
       const ts = String(Date.now());
       const params = { shareCode: code, accessCode };
       const sig = ctSign({ ...params, Timestamp: ts, AppKey: CT_APPKEY });
-      const infoRes = await req(`https://cloud.189.cn/api/open/share/getShareInfoByCodeV2.action?${new URLSearchParams(params)}`, {
+      const infoRes = await ctReq(`https://cloud.189.cn/api/open/share/getShareInfoByCodeV2.action?${new URLSearchParams(params)}`, {
         headers: { Accept: 'application/json;charset=UTF-8', 'Sign-Type': '1', Signature: sig, Timestamp: ts, AppKey: CT_APPKEY, Referer: 'https://cloud.189.cn/web/main/' },
       });
       const infoText = await infoRes.text();
@@ -922,7 +934,7 @@ const ctyun = {
       if (code && accessCode) cookieParts.push(`share_${code}=${accessCode}`);
       if (cred.ctCookie) cookieParts.push(cred.ctCookie.trim());
       if (cookieParts.length) headers['Cookie'] = cookieParts.join('; ');
-      const r = await req(`https://cloud.189.cn/api/open/share/listShareDir.action?${new URLSearchParams(params)}`, { headers });
+      const r = await ctReq(`https://cloud.189.cn/api/open/share/listShareDir.action?${new URLSearchParams(params)}`, { headers });
       const text = await r.text();
       let data = null;
       try { data = ctParse(text); } catch { break; }
@@ -1675,12 +1687,12 @@ async function health(env) {
   const results = await Promise.all(probes.map(async ([name, u]) => {
     // 单次探测从 CF 边缘连国内接口偶有抖动（2026-11-26 实测：同一接口
     // 连查三次，小飞机/天翼轮流误报不通，但解析本身一直正常）。失败隔
-    // 1.5 秒重试一次，两次都失败才报不通；真宕机两次必现，不会被放过。
+    // 1 秒重试共三次，三次都失败才报不通；真宕机三次必现，不会被放过（2026-12-16 天翼三路同抖后由两次改三次）。
     let last = { name, reachable: false, status: 0 };
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt) await new Promise(r => setTimeout(r, 1500));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise(r => setTimeout(r, 1000));
       try {
-        const r = await fetchT(u, { method: 'GET', headers: { 'User-Agent': UA_PC }, redirect: 'manual' }, 10000);
+        const r = await fetchT(u, { method: 'GET', headers: { 'User-Agent': UA_PC }, redirect: 'manual' }, 8000);
         last = { name, reachable: r.status < 500, status: r.status };
         if (last.reachable) break;
       } catch (e) { last = { name, reachable: false, status: 0 }; }
