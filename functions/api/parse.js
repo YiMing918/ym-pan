@@ -1785,20 +1785,33 @@ export async function onRequest(context) {
           const dig = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
           return [...new Uint8Array(dig)].map(x => x.toString(16).padStart(2, '0')).join('');
         };
+        // 与 owner.js passOkInfo/hashPass 完全同口径：现行 v3 PBKDF2-SHA256
+        // 10 万轮（Workers 硬顶）；v2 加盐单轮 SHA-256 与纯 SHA-256 旧格式
+        // 保持可验、验过懒升级到 v3。改格式必须两处一起改。
+        const pbkdf2hex = async (saltHex, iter) => {
+          const salt = new Uint8Array(saltHex.match(/../g).map(x => parseInt(x, 16)));
+          const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(op), 'PBKDF2', false, ['deriveBits']);
+          const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, key, 256);
+          return [...new Uint8Array(bits)].map(x => x.toString(16).padStart(2, '0')).join('');
+        };
         let passOkFlag = false;
-        if (oh.startsWith('v2$')) {
+        if (oh.startsWith('v3$')) {
+          const parts = oh.split('$');
+          const iter = Number(parts[1]);
+          if (parts.length === 4 && Number.isInteger(iter) && iter >= 10000 && iter <= 100000 && /^[0-9a-f]+$/i.test(parts[2] || '') && !(parts[2].length % 2)) {
+            passOkFlag = await teq(await pbkdf2hex(parts[2], iter), parts[3] || '');
+          }
+        } else if (oh.startsWith('v2$')) {
           const salt = oh.slice(3, oh.indexOf('$', 3));
           passOkFlag = await teq(await sha(salt + ':' + op), oh.slice(3 + salt.length + 1));
         } else {
           passOkFlag = await teq(await sha(op), oh);
         }
         if (passOkFlag) {
-          // 旧格式（无盐）哈希懒升级：与 owner.js passOkInfo/hashPassV2 完全同口径——
-          // 验过即重写为 v2$<12 字节随机盐 hex>$<sha256(salt+':'+pass)>；升级失败不影响本次解析。
-          if (!oh.startsWith('v2$')) {
+          if (!oh.startsWith('v3$')) {
             try {
-              const salt = [...crypto.getRandomValues(new Uint8Array(12))].map(x => x.toString(16).padStart(2, '0')).join('');
-              await kv.put('owner_hash', 'v2$' + salt + '$' + (await sha(salt + ':' + op)));
+              const salt = [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join('');
+              await kv.put('owner_hash', 'v3$100000$' + salt + '$' + (await pbkdf2hex(salt, 100000)));
             } catch { /* 懒升级失败不影响解析，下次验过再试 */ }
           }
           try { await kv.delete(rlKey); } catch { /* 清零失败不影响解析 */ }

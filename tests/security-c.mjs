@@ -56,6 +56,20 @@ const req = (url, { method = 'GET', ip = '1.2.3.4', body, headers = {} } = {}) =
   globalThis.fetch = async () => T('<html><meta property="og:title" content="t"><meta property="og:video" content="https://cdn.example/v.mp4"></html>');
   r = await video.handleVideo({ text: 'https://example.com/watch/1' }); d = await r.json();
   chk('C9 公网 generic 正常', d.ok && d.url === 'https://cdn.example/v.mp4', JSON.stringify(d).slice(0, 160));
+  // 已识别平台短链（t.cn 谁都能生成）跳私网：fetchText 逐跳复检，只许请求第一跳
+  calls.length = 0;
+  globalThis.fetch = async (url) => { calls.push(String(url)); if (String(url).includes('127.0.0.1')) return T('secret'); return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/secret' } }); };
+  r = await video.handleVideo({ text: 'https://t.cn/AbCdEf' }); d = await r.json();
+  chk('C9 短链跳私网逐跳拦截', !d.ok && calls.length === 1 && calls[0].includes('t.cn'), JSON.stringify(d).slice(0, 120) + ' calls=' + JSON.stringify(calls));
+  // fetchText 公网跳转链正常跟随 + finalUrl；跨源摘 Cookie、302 POST 转 GET 丢 body
+  const seen = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    seen.push({ u: String(url), method: opts.method, body: opts.body, headers: opts.headers || {} });
+    if (String(url).includes('t.cn')) return new Response(null, { status: 302, headers: { location: 'https://weibo.com/123/abc' } });
+    return T('landed');
+  };
+  const fr = await video.fetchText('https://t.cn/xyz', { method: 'POST', body: 'x=1', headers: { Cookie: 'SUB=secret', 'Content-Type': 'application/x-www-form-urlencoded' } });
+  chk('C9 fetchText 跳转跟随与跨源摘凭证', fr.text === 'landed' && fr.finalUrl === 'https://weibo.com/123/abc' && seen.length === 2 && seen[1].method === 'GET' && !seen[1].body && !('Cookie' in seen[1].headers) && !('Content-Type' in seen[1].headers), JSON.stringify(seen));
 }
 
 /* ---------- C-10 蓝奏主机校验 + 复用 parse mock ---------- */
@@ -104,8 +118,13 @@ const req = (url, { method = 'GET', ip = '1.2.3.4', body, headers = {} } = {}) =
     return J({});
   };
   const env = { PAN_KV: kv, PATROL_KEY: 'patrol-secret-123' };
+  // 首次绑定无巡检口令、无设置窗口：拒绝发码（防陌生人抢绑）
   let resp = await qrReq({ request: req('http://local/api/qr'), env });
   let d = await resp.json();
+  chk('C16 首次绑定无门拒绝', resp.status === 403 && !d.ok, JSON.stringify(d));
+  kv.map.set('owner_setup_until', String(Date.now() + 600000));
+  resp = await qrReq({ request: req('http://local/api/qr'), env });
+  d = await resp.json();
   chk('C16 start 回 session id 并分槽存', d.ok && !!d.id && kv.map.has('qr_pending:' + d.id) && !kv.map.has('qr_pending'), JSON.stringify(d));
   const id1 = d.id;
   resp = await qrReq({ request: req('http://local/api/qr'), env }); d = await resp.json();
@@ -178,6 +197,14 @@ const req = (url, { method = 'GET', ip = '1.2.3.4', body, headers = {} } = {}) =
   resp = await ownerReq({ request: req('http://local/api/owner', { method: 'POST', body: { action: 'verify', pass: 'secret1' } }), env: { PAN_KV: kv } });
   d = await resp.json();
   chk('C41 verify 后回清单', d.ok && Array.isArray(d.vaulted) && d.vaulted.includes('quark') && d.quarkBound === true, JSON.stringify(d));
+  // 旧纯 SHA-256 哈希验过即懒升级 v3 PBKDF2 10 万轮，升级后仍可验、错口令仍拒
+  chk('C41 旧哈希升级 v3 PBKDF2', /^v3\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}$/.test(kv.map.get('owner_hash') || ''), kv.map.get('owner_hash'));
+  resp = await ownerReq({ request: req('http://local/api/owner', { method: 'POST', body: { action: 'verify', pass: 'secret1' } }), env: { PAN_KV: kv } });
+  d = await resp.json();
+  chk('C41 v3 哈希可验', d.ok === true, JSON.stringify(d));
+  resp = await ownerReq({ request: req('http://local/api/owner', { method: 'POST', body: { action: 'verify', pass: 'wrong-pass' } }), env: { PAN_KV: kv } });
+  d = await resp.json();
+  chk('C41 v3 错口令拒绝', resp.status === 403 && !d.ok, JSON.stringify(d));
 }
 
 /* ---------- C-36 parse 限流 + 分页硬顶 ---------- */

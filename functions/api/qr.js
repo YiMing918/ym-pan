@@ -1,7 +1,9 @@
 // 夸克扫码登录 → 巡检凭证存入 KV（绑定名 PAN_KV，键 quark_cookie）
 // 供「真解析自检」使用：巡检用部署者自己的夸克账号定期真解析一个固定测试分享。
 // 普通访客解析不读这个 Cookie；未绑 KV / 未配 PATROL_KEY 的部署上本接口直接报未启用。
-// 安全口径：KV 里还没有凭证时允许首次扫码绑定；已绑定后必须带 x-patrol-key 才能重绑。
+// 安全口径：首次绑定与重绑同门——必须带 x-patrol-key，或在站长设置窗口
+// （owner_setup_until，巡检口令开启的 30 分钟）内操作。此前首次绑定无校验，
+// 部署后站长自己绑定前有被陌生人抢绑巡检凭证的窗口。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CLIENT_ID = '532';
@@ -78,8 +80,15 @@ async function start(request, env) {
   if (!kv) return json({ ok: false, error: '巡检未启用：需要先给项目绑定 KV（PAN_KV）并配置 PATROL_KEY 环境变量' });
   if (await qrRlOver(kv, request)) return json({ ok: false, error: '发码太频繁了，请 10 分钟后再试' }, 429);
   const existing = await kv.get('quark_cookie');
-  if (existing && !(await timingEq(request.headers.get('x-patrol-key') || '', env.PATROL_KEY))) {
+  const patrolOk = await timingEq(request.headers.get('x-patrol-key') || '', env.PATROL_KEY);
+  if (existing && !patrolOk) {
     return json({ ok: false, error: '巡检凭证已绑定。如需重绑，请管理员带巡检口令操作' });
+  }
+  if (!existing && !patrolOk) {
+    const until = Number((await kv.get('owner_setup_until')) || 0);
+    if (!(until > Date.now())) {
+      return json({ ok: false, error: '首次绑定需要先开启站长设置窗口（用巡检口令开 30 分钟，方法见 README「认领站长」），或带巡检口令操作，防止陌生人抢绑' }, 403);
+    }
   }
   const requestId = crypto.randomUUID();
   const r = await fetchT(`https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=${CLIENT_ID}&v=1.2&request_id=${encodeURIComponent(requestId)}`, {

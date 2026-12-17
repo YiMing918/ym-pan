@@ -1,7 +1,7 @@
 // 站长保险箱：站长口令 + 凭证保险箱（存站长自己的 Cloudflare KV: PAN_KV）
 // 用途：站长把各家凭证存进保险箱一次，之后在任何设备上只输口令即可免填解析（用的仍是站长自己的账号）。
 // 安全边界：
-//  - 口令只存 SHA-256 哈希（owner_hash），原文不落盘。
+//  - 口令只存 PBKDF2-SHA256 哈希（owner_hash，v3 格式 10 万轮），原文不落盘。
 //  - 设置/重置口令只能在「设置窗口」内：窗口由巡检口令（PATROL_KEY，仅助理侧持有）开启 30 分钟，防止陌生人抢设。
 //  - 重置口令会清空保险箱内全部凭证（防旧口令泄露连带）。
 //  - 保险箱读写都要验口令；解析接口（parse.js）在请求带 x-owner-pass 且验过时才用保险箱兜底。
@@ -56,25 +56,47 @@ async function timingEq(a, b) {
   return d === 0;
 }
 
-// 口令哈希：新格式 v2$<salt>$<sha256(salt+':'+pass)>（加盐）；旧格式为纯 SHA-256（64 位十六进制）。
-// passOkMasked 返回命中后是否需要把存储升级到新格式（调用方负责在成功路径落盘，避免改口令流程被干扰）。
+// 口令哈希：现行格式 v3$<轮数>$<salt hex>$<PBKDF2-SHA256 hex>。
+// 10 万轮是 Cloudflare Workers WebCrypto PBKDF2 的硬顶（与 ym-nav/ym-blog 同口径）；
+// 此前 v2 只是加盐单轮 SHA-256，KV 泄露后可被快速离线爆破。旧格式
+// v2$<salt>$<sha256(salt+':'+pass)> 与纯 SHA-256（64 位十六进制）保持可验，
+// 验过即懒升级到 v3（passOkInfo 返回 upgrade，调用方在成功路径落盘）。
+// parse.js 的保险箱兜底验口令与这里完全同口径，改格式必须两处一起改。
+const PBKDF2_ITER = 100000;
+async function pbkdf2hex(pass, saltHex, iter) {
+  const salt = new Uint8Array(saltHex.match(/../g).map(x => parseInt(x, 16)));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, key, 256);
+  return [...new Uint8Array(bits)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+async function hashPass(pass) {
+  const salt = [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join('');
+  return 'v3$' + PBKDF2_ITER + '$' + salt + '$' + (await pbkdf2hex(pass, salt, PBKDF2_ITER));
+}
 async function passOkInfo(kv, pass) {
   if (!pass) return { ok: false, upgrade: null };
   const h = await kv.get('owner_hash');
   if (!h) return { ok: false, upgrade: null };
+  if (h.startsWith('v3$')) {
+    const parts = h.split('$');
+    // 轮数夹取：存量只由本代码以 PBKDF2_ITER 生成，超出 [10000, 100000]
+    // 只可能是坏数据/篡改（>10 万 Workers 直接抛错，超大值等于登录 DoS）。
+    const iter = Number(parts[1]);
+    if (parts.length !== 4 || !Number.isInteger(iter) || iter < 10000 || iter > PBKDF2_ITER || !/^[0-9a-f]+$/i.test(parts[2] || '') || parts[2].length % 2) {
+      return { ok: false, upgrade: null };
+    }
+    const ok = await timingEq(await pbkdf2hex(pass, parts[2], iter), parts[3] || '');
+    return { ok, upgrade: ok && iter < PBKDF2_ITER ? await hashPass(pass) : null };
+  }
   if (h.startsWith('v2$')) {
     const salt = h.slice(3, h.indexOf('$', 3));
     const ok = await timingEq(await sha256hex(salt + ':' + pass), h.slice(3 + salt.length + 1));
-    return { ok, upgrade: null };
+    return { ok, upgrade: ok ? await hashPass(pass) : null };
   }
   const ok = await timingEq(await sha256hex(pass), h);
-  return { ok, upgrade: ok ? await hashPassV2(pass) : null };
+  return { ok, upgrade: ok ? await hashPass(pass) : null };
 }
 async function passOk(kv, pass) { return (await passOkInfo(kv, pass)).ok; }
-async function hashPassV2(pass) {
-  const salt = [...crypto.getRandomValues(new Uint8Array(12))].map(x => x.toString(16).padStart(2, '0')).join('');
-  return 'v2$' + salt + '$' + (await sha256hex(salt + ':' + pass));
-}
 // 验口令失败限流：同来源 IP 在 KV 里计数，15 分钟内失败 >=10 次锁定 15 分钟（成功一次清零）
 async function rlCheck(kv, request) {
   const ip = request.headers.get('cf-connecting-ip') || 'unknown';
@@ -172,7 +194,7 @@ export async function onRequest(context) {
     const p = String(body.pass || '');
     if (p.length < 6) return fail('口令至少 6 位');
     await rlClear(kv, rl0.ip);
-    await kv.put('owner_hash', await hashPassV2(p));
+    await kv.put('owner_hash', await hashPass(p));
     await kv.delete('owner_setup_until');
     if (had) { // 重置口令：清空保险箱凭证，防旧口令泄露连带
       for (const d of Object.keys(VAULT_KEYS)) await kv.delete('vault_' + d);
@@ -189,7 +211,7 @@ export async function onRequest(context) {
     return fail('未知动作');
   }
 
-  // 以下动作都要验口令（带失败限流；验过后把旧哈希无感升级为加盐格式）
+  // 以下动作都要验口令（带失败限流；验过后把旧哈希无感升级为 v3 PBKDF2 格式）
   const pass = String(body.pass || request.headers.get('x-owner-pass') || '');
   const rl = await rlCheck(kv, request);
   if (rl.locked) return fail('口令尝试过于频繁，请 15 分钟后再试', 429);
@@ -209,7 +231,7 @@ export async function onRequest(context) {
   if (action === 'changepass') {
     const np = String(body.newPass || '');
     if (np.length < 6) return fail('新口令至少 6 位');
-    await kv.put('owner_hash', await hashPassV2(np));
+    await kv.put('owner_hash', await hashPass(np));
     // 改口令一并轮换恢复码（与 setpass 同口径）：若口令与旧恢复码曾一并泄露，
     // 只改口令挡不住对方用旧恢复码走 setpass 再改密。新码只在本次响应里明文出现一次。
     const recovery = genRecovery();

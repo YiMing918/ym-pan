@@ -2,7 +2,7 @@
 
 把网盘分享链接解析成**真实直链**，交给 1DM+、ADM、aria2 等下载器下载；另带短视频去水印解析。部署在 Cloudflare Pages + Functions，免费额度内运行，**跟着本文一步一步做就能部署出你自己的一个站**。
 
-![Version](https://img.shields.io/badge/版本-v1.9.18-blue) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages%20%2B%20Functions-f38020) ![License](https://img.shields.io/badge/license-MIT-green) ![Drives](https://img.shields.io/badge/%E7%BD%91%E7%9B%98-11%20%E5%AE%B6-blue) ![Video](https://img.shields.io/badge/%E8%A7%86%E9%A2%91%E8%A7%A3%E6%9E%90-9%20%E5%B9%B3%E5%8F%B0-ff69b4) ![Price](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%88%90%E6%9C%AC-%E5%85%8D%E8%B4%B9%E9%A2%9D%E5%BA%A6%E5%86%85-brightgreen)
+![Version](https://img.shields.io/badge/版本-v1.9.19-blue) ![Cloudflare Pages](https://img.shields.io/badge/Cloudflare-Pages%20%2B%20Functions-f38020) ![License](https://img.shields.io/badge/license-MIT-green) ![Drives](https://img.shields.io/badge/%E7%BD%91%E7%9B%98-11%20%E5%AE%B6-blue) ![Video](https://img.shields.io/badge/%E8%A7%86%E9%A2%91%E8%A7%A3%E6%9E%90-9%20%E5%B9%B3%E5%8F%B0-ff69b4) ![Price](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%88%90%E6%9C%AC-%E5%85%8D%E8%B4%B9%E9%A2%9D%E5%BA%A6%E5%86%85-brightgreen)
 
 **[下载最新版](https://github.com/YiMing918/ym-pan/releases/latest)**
 
@@ -265,7 +265,7 @@
 5. 忘口令：点「忘口令？用恢复码重置」输恢复码即可；恢复码也丢了，看 MAINTENANCE.md 的 Cloudflare 后台终极重置法。
 
 ### 第七步：扫码绑定夸克巡检（站长专用，可选但推荐）
-1. 在「②」下方「夸克巡检凭证（扫码绑定）」点生成二维码。
+1. 首次绑定先按第六步的方法开启站长设置窗口（30 分钟内有效，防陌生人抢绑；已绑定过再重绑则要带巡检口令）。然后在「②」下方「夸克巡检凭证（扫码绑定）」点生成二维码。
 2. 手机打开**夸克网盘 App** 扫码并确认登录（码过期会自动换新，页面有倒计时；扫完要立刻在 App 里确认）。
 3. 绑定后巡检接口 `/api/patrol` 即可用该凭证做真解析自检；日常由看门狗/巡检脚本带巡检口令调用，本人不用管。
 
@@ -882,6 +882,7 @@ README.md                   你正在看的这份
 
 ## 版本历史
 
+- **v1.9.19（2026-12-17）**：外部审计核验修复批：①视频解析短链跳转逐跳复检——此前已识别平台的 fetchText 只查入口、跳转由 fetch 自动跟随，t.cn 等谁都能生成的短链跳到本机/内网/云元数据地址可绕过（SSRF），现手动逐跳跟随、每跳过 SSRF 护栏、跨源跳转摘 Cookie/Authorization；②站长口令哈希升级 PBKDF2-SHA256 10 万轮（v3 格式，Workers 硬顶）——此前加盐单轮 SHA-256 在 KV 泄露后可快速离线爆破，旧格式验过即懒升级、站长无感，owner 与 parse 保险箱兜底两处同口径；③夸克巡检首次扫码绑定加门（须在站长设置窗口内或带巡检口令），堵部署后被抢绑的窗口。定向测试新增短链跳私网、跨源摘凭证、旧哈希升级 v3、首次绑定门四项。
 - **v1.9.18（2026-12-12）**：全球同类对照补短板 + 全自动验收：凭证输入框改密码型遮罩（点「显示」才露原文，防旁人瞄屏）；解析历史（分享链接+提取码）与凭证同口径本机加密保存；新增上游感知管线（每周自动查口径来源仓库新动态，有变化开 Issue 留痕并更新基线，不静默过期；协议级变化不能机械自动合并，靠 Issue 提醒人工/AI 跟进，访客侧有手填/多路线兜底）；GitHub Actions 依赖改 Dependabot 每周自动提 PR、测试全过自动合并（不过不合并、留 PR 留痕）。
 - **v1.9.17（2026-12-12）**：借 YunGet 的凭证保管与故障自愈思路（只借思路、代码自研，YunGet 为 AGPL 未抄代码）：①访客凭证与站长口令改本机加密保存（WebCrypto AES-256-GCM、设备密钥不可导出存 IndexedDB，旧明文自动迁移，不支持加密的浏览器明示回落），新增口令加密导出/导入备份（PBKDF2-SHA256 31 万轮 + AES-256-GCM，只导入本站已知字段）；②百度故障自愈：取页/验码/列目录/取签名/取直链遇 429/503 按 Retry-After 冷却自动重试（封顶 5 秒、最多 2 次，冷却太久直接报秒数），直链被 403 或签名过期（-21）自动换新签名重试一次，旧会话列目录 403 自动重新打开分享再列；转存等有副作用请求不自动重发，风控 errno 不重试。新增 tests/cred-crypto.mjs 与冒烟用例（429 冷却、403 换链）。
 - **v1.9.16（2026-11-30）**：123 取链报错分清三种——没令牌、令牌失效、分享方流量包用完（5113），分别给出明确提示。

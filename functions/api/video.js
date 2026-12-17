@@ -25,17 +25,42 @@ status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Con
 });
 const fail = (error, extra = {}) => typeof extra === 'number' ? json({ ok: false, error }, extra) : json({ ok: false, error, ...extra });
 
-async function fetchText(url, { ua = UA_DESKTOP, headers = {}, method = 'GET', body, redirect = 'follow', timeout = 25000} = {}) {
-// M4 护栏推广：已识别平台的上游域名都是固定公网域名，但短链入口 URL 来自用户输入——
-// 入口先过一遍 isBlockedHost 复检（本机/内网/保留段直接拒），与通用兜底 safeFetchText 同口径。
-// 只查入口不逐跳复检：fetchText 的跟随跳转由 fetch 自动完成、无法逐跳拦截，逐跳复检仍归 safeFetchText。
-try { const hu = new URL(String(url)); if (isBlockedHost(hu.hostname)) throw new Error('这个地址是内网/本机地址，不能解析'); } catch (e) { if (/内网|本机/.test(e.message || '')) throw e; }
+export async function fetchText(url, { ua = UA_DESKTOP, headers = {}, method = 'GET', body, redirect = 'follow', timeout = 25000} = {}) {
+// 短链入口 URL 来自用户输入（t.cn / v.douyin.com 等短链服务谁都能生成跳转目标），
+// 跳转必须手动逐跳跟随、每一跳都过 assertSafeGenericUrl 复检（与通用兜底
+// safeFetchText 同口径）：此前 redirect:'follow' 只查入口，短链跳到 127.0.0.1 /
+// 云元数据地址就能绕过（SSRF）。跨源跳转时摘掉 Cookie/Authorization，防凭证
+// 被短链带到第三方；301/302/303 按 fetch 规范把非 GET/HEAD 改 GET 并丢 body。
+let cur = assertSafeGenericUrl(url);
+let curMethod = method, curBody = body;
+let curHeaders = { 'User-Agent': ua, 'Accept-Language': 'zh-CN,zh;q=0.9', ...headers };
 const ctl = new AbortController();
 const t = setTimeout(() => ctl.abort(), timeout);
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 try {
-const res = await fetch(url, { method, body, redirect, signal: ctl.signal, headers: { 'User-Agent': ua, 'Accept-Language': 'zh-CN,zh;q=0.9',...headers}});
-return { res, text: await res.text(), finalUrl: res.url};
-} finally { clearTimeout(t);}
+for (let hop = 0; hop <= 10; hop++) {
+const res = await fetch(cur.toString(), { method: curMethod, body: curBody, redirect: 'manual', signal: ctl.signal, headers: curHeaders });
+const loc = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
+if (redirect === 'follow' && REDIRECTS.has(res.status) && loc) {
+if (hop === 10) throw new Error('跳转次数过多');
+let next; try { next = new URL(loc, cur); } catch { throw new Error('跳转地址格式不对'); }
+assertSafeGenericUrl(next); // 每一跳都复检，私网跳转整链放弃、绝不发出下一跳请求
+try { if (res.body) await res.body.cancel(); } catch { /* ignore */ }
+if (next.origin !== cur.origin) {
+curHeaders = { ...curHeaders };
+for (const k of Object.keys(curHeaders)) if (/^(cookie|authorization)$/i.test(k)) delete curHeaders[k];
+}
+if ((res.status === 303 || ((res.status === 301 || res.status === 302) && curMethod !== 'GET' && curMethod !== 'HEAD'))) {
+curMethod = 'GET'; curBody = undefined;
+curHeaders = { ...curHeaders };
+for (const k of Object.keys(curHeaders)) if (/^(content-type|content-length)$/i.test(k)) delete curHeaders[k];
+}
+cur = next; continue;
+}
+return { res, text: await res.text(), finalUrl: cur.toString() };
+}
+throw new Error('跳转次数过多');
+} finally { clearTimeout(t); }
 }
 
 /* ---- 通用兜底专用 SSRF 护栏（C-9，精简版）----
