@@ -6,10 +6,10 @@
  },
  "OpenListTeam/OpenList": {
   "archived": false,
-  "pushed_at": "2026-12-15T23:08:39Z",
+  "pushed_at": "2026-12-21T03:53:51Z",
   "release": "v4.2.10"
  },
- "_checked_at": "2026-12-16T18:37:13.313003+00:00",
+ "_checked_at": "2026-12-21T07:50:28.876126+00:00",
  "hmjz100/LinkSwift": {
   "archived": false,
   "pushed_at": "2026-12-10T10:01:44Z",
@@ -17,8 +17,8 @@
  },
  "jiayuxuan123/YunGet": {
   "archived": false,
-  "pushed_at": "2026-12-15T08:15:31Z",
-  "release": "v2.8.13"
+  "pushed_at": "2026-12-20T12:55:55Z",
+  "release": "v2.8.15"
  },
  "qaiu/netdisk-fast-download": {
   "archived": false,
@@ -32,7 +32,7 @@
  },
  "yt-dlp/yt-dlp": {
   "archived": false,
-  "pushed_at": "2026-12-14T23:53:01Z",
+  "pushed_at": "2026-12-18T23:20:38Z",
   "release": "2026.12.12"
  }
 }
