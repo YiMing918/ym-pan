@@ -121,7 +121,8 @@ function coolHint(resp) {
 }
 const form = (obj) => new URLSearchParams(obj).toString();
 function fmtErr(prefix, data, map = {}) {
-  const code = data && (data.errno !== undefined ? data.errno : data.code !== undefined ? data.code : data.error_code);
+  const rawCode = data && (data.errno !== undefined ? data.errno : data.code !== undefined ? data.code : data.error_code);
+  const code = (rawCode === null || rawCode === '') ? undefined : rawCode;
   if (code !== undefined && map[code]) return `${prefix}：${map[code]}`;
   const msg = data && (data.errmsg || data.message || data.msg || data.error_description || data.show_msg);
   return `${prefix}${code !== undefined ? `（错误 ${code}）` : ''}${msg ? `：${msg}` : ''}`;
@@ -169,6 +170,10 @@ const bd = {
       };
     };
     const page = await reqCool(`https://pan.baidu.com/s/1${surl}`, { jar });
+    // 死分享/假分享百度分享页直接回 404（2026-12-25 实测）；不先拦住就会继续走
+    // verify，百度对不存在的分享回 errno:null，报错变成看不懂的「错误 null」，
+    // watchdog 结构探针也因此连红两天。真分享页是 200，不受影响。
+    if (page.status === 404) throw new Error('分享不存在或已取消');
     const meta = { surl, ...pickFrom(await page.text()) };
     const v = await reqJsonCool(`https://pan.baidu.com/share/verify?surl=${surl}&channel=chunlei&web=1&app_id=250528&clienttype=0`, {
       method: 'POST', jar,
@@ -176,6 +181,9 @@ const bd = {
       body: form({ pwd: pwd || '', vcode: '', vcode_str: '' }),
     });
     if (!v.data || v.data.errno !== 0) {
+      // errno 为 null 是百度对不存在/已取消分享的新回法（2026-12-25 实测），
+      // 不是提取码错；单独给人话，也让 watchdog 探针认得这个形状。
+      if (v.data && (v.data.errno === null || v.data.errno === undefined)) throw new Error('提取码验证失败：分享不存在或已取消');
       throw new Error(fmtErr('提取码验证失败', v.data, {
         '-9': '提取码不正确', '-12': '验证被拒（页面校验未过），请稍后重试',
         '-62': '触发百度验证码，稍后再试或换网络', '105': '分享不存在或已取消',
