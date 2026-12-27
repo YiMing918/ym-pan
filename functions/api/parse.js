@@ -25,7 +25,7 @@ const DRIVES = {
    pan123Bases：123 的两条接口路线，按顺序尝试，第一条通就用第一条。 */
 const CONFIG = {
   lanzouMirrors: ['lanzoui.com', 'lanzoux.com', 'lanzouo.com', 'lanzouq.com', 'lanzoup.com', 'lanzouh.com'],
-  pan123Bases: ['https://yun.123pan.cn/b/api', 'https://www.123865.com/b/api'],
+  pan123Bases: ['https://www.123865.com/b/api', 'https://yun.123pan.cn/b/api'],
 };
 /* ==== CONFIG:END ==== */
 
