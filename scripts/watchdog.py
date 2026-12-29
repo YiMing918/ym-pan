@@ -2,7 +2,11 @@
 """ym-pan 看门狗（跑在 GitHub Actions 里，不依赖任何外部服务/账号）：
 每天巡检线上站点与各家接口；能机械修的自己修（只改 parse.js 里 CONFIG 区的
 蓝奏镜像域名顺序/存废、123 路线顺序），改完触发部署工作流上线；
-其余异常在仓库开/更新一个 watchdog 标签的 Issue 留痕。全好则关掉旧 Issue。
+其余异常在仓库开/更新一个 watchdog 标签的 Issue 留痕。
+探针防抖（2026-12-29）：判死先隔 15 秒复测、两测都死才算死；异常须连续
+2 轮巡检都复现才开 Issue（首轮只记状态、不标红）；恢复同样迟滞——已有
+Issue 时须连续 2 轮全好才关，中间再坏则恢复计数清零。跨轮计数存仓库
+.watchdog/state.json，由看门狗自己提交（状态没变不提交）。
 站点地址：优先读 Secrets 里的 SITE_URL，没配就用 https://<仓库名>.pages.dev。
 """
 import datetime
@@ -22,6 +26,11 @@ PARSE_JS = 'functions/api/parse.js'
 repo_full = os.environ.get('GITHUB_REPOSITORY', '')  # owner/repo
 repo_name = repo_full.split('/')[-1] if '/' in repo_full else 'ym-pan'
 BASE = (os.environ.get('SITE_URL') or f'https://{repo_name}.pages.dev').rstrip('/')
+
+RETEST_DELAY = 15        # 判死复测间隔（秒）：一次连接级失败多半是抖动
+BAD_ROUNDS_TO_OPEN = 2   # 连续几轮异常才开 Issue
+GOOD_ROUNDS_TO_CLOSE = 2  # 已有 Issue 时连续几轮全好才关（恢复迟滞）
+STATE_FILE = '.watchdog/state.json'
 
 problems = []   # 需要留痕的异常
 fixes = []      # 已自动修复的项
@@ -50,6 +59,19 @@ def strict_dead(url):
     if st == 0 or st >= 500:
         return True, f'status={st} {txt[:80]}'
     return False, f'status={st}'
+
+
+def strict_dead_confirmed(url, delay=RETEST_DELAY, sleep=time.sleep, checker=strict_dead):
+    """判死复测：首测连接级死 → 隔 delay 秒复测，两测都死才算死。
+    首测活不等待；复测活了按抖动处理（活），避免一次抖动就换线/摘镜像。"""
+    dead, why = checker(url)
+    if not dead:
+        return False, why
+    sleep(delay)
+    dead2, why2 = checker(url)
+    if dead2:
+        return True, f'两测都死（{why}；复测 {why2}）'
+    return False, f'首测死、{delay} 秒复测活（抖动，首测 {why}）'
 
 
 def probe_site():
@@ -251,7 +273,7 @@ def mechanical_fixes():
     # 蓝奏镜像：活的排前，连接级死的摘掉（至少保留 2 个）
     alive, dead = [], []
     for d in mirrors:
-        is_dead, why = strict_dead(f'https://www.{d}/')
+        is_dead, why = strict_dead_confirmed(f'https://www.{d}/')
         (dead if is_dead else alive).append(d)
         if is_dead:
             notes.append(f'蓝奏镜像 {d} 疑似失效（{why}）')
@@ -263,8 +285,8 @@ def mechanical_fixes():
             fixes.append(f'蓝奏镜像重排：活 {alive}' + (f'，摘掉 {dead}' if len(alive) >= 2 else ''))
     # 123 路线：第一条连接级死、第二条活 → 交换
     if len(bases) >= 2:
-        d0, _ = strict_dead(bases[0] + '/share/get?limit=1&shareKey=x&ParentFileId=0')
-        d1, _ = strict_dead(bases[1] + '/share/get?limit=1&shareKey=x&ParentFileId=0')
+        d0, _ = strict_dead_confirmed(bases[0] + '/share/get?limit=1&shareKey=x&ParentFileId=0')
+        d1, _ = strict_dead_confirmed(bases[1] + '/share/get?limit=1&shareKey=x&ParentFileId=0')
         if d0 and not d1:
             new_bases = [bases[1], bases[0]] + bases[2:]
             fixes.append('123 路线交换：主接口连接级失败，已把备用接口提为主')
@@ -299,7 +321,78 @@ def commit_and_deploy():
     notes.append('已触发部署工作流' if r.returncode == 0 else '触发部署失败：' + r.stderr[:150])
 
 
+def load_state():
+    """跨轮防抖计数。文件缺失/损坏按全新状态处理，不让状态文件拖垮巡检。"""
+    try:
+        with open(STATE_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        return {'consecutive_bad': int(d.get('consecutive_bad', 0)),
+                'consecutive_good': int(d.get('consecutive_good', 0)),
+                'last_problem_keys': list(d.get('last_problem_keys', []))}
+    except Exception:
+        return {'consecutive_bad': 0, 'consecutive_good': 0, 'last_problem_keys': []}
+
+
+def decide_issue(state, abnormal, has_open_issue, problem_keys=()):
+    """防抖裁决（纯函数，可单测）。返回 (动作, 新状态)。
+    动作：open_or_comment=开/更新 Issue；hold_bad=首轮异常只记状态不开帖；
+    hold_good=恢复观察中暂不关帖；close=连续全好够轮数关帖；none=无事。
+    计数封顶到阈值：状态稳定后不再变化，避免每轮空提交。"""
+    bad = int(state.get('consecutive_bad', 0))
+    good = int(state.get('consecutive_good', 0))
+    if abnormal:
+        bad = min(bad + 1, BAD_ROUNDS_TO_OPEN)
+        new = {'consecutive_bad': bad, 'consecutive_good': 0,
+               'last_problem_keys': sorted(problem_keys)}
+        if has_open_issue or bad >= BAD_ROUNDS_TO_OPEN:
+            return 'open_or_comment', new
+        return 'hold_bad', new
+    if not has_open_issue:
+        return 'none', {'consecutive_bad': 0, 'consecutive_good': 0, 'last_problem_keys': []}
+    good = min(good + 1, GOOD_ROUNDS_TO_CLOSE)
+    if good >= GOOD_ROUNDS_TO_CLOSE:
+        return 'close', {'consecutive_bad': 0, 'consecutive_good': 0, 'last_problem_keys': []}
+    return 'hold_good', {'consecutive_bad': 0, 'consecutive_good': good,
+                         'last_problem_keys': list(state.get('last_problem_keys', []))}
+
+
+def persist_state(new_state):
+    """状态有变化才写文件并提交推送。返回 True=正常（含无变化跳过）。"""
+    text = json.dumps(new_state, ensure_ascii=False, indent=1, sort_keys=True) + '\n'
+    try:
+        with open(STATE_FILE, encoding='utf-8') as f:
+            if f.read() == text:
+                return True
+    except Exception:
+        pass
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE, 'w', encoding='utf-8') as f:
+        f.write(text)
+    for args in (('config', 'user.name', 'ym-pan-watchdog'),
+                 ('config', 'user.email', 'watchdog@localhost'),
+                 ('add', STATE_FILE)):
+        r = sh('git', *args)
+        if r.returncode != 0:
+            notes.append(f"防抖状态保存失败：git {' '.join(args)} 出错：" + (r.stderr or '').strip()[:200])
+            return False
+    if sh('git', 'diff', '--cached', '--quiet').returncode == 0:
+        return True
+    r = sh('git', 'commit', '-m', 'watchdog: 防抖状态更新（连续异常 '
+           f"{new_state['consecutive_bad']} 轮 / 连续全好 {new_state['consecutive_good']} 轮）")
+    if r.returncode != 0:
+        notes.append('防抖状态保存失败：git commit 出错：' + ((r.stderr or r.stdout) or '').strip()[:200])
+        return False
+    r = sh('git', 'push')
+    if r.returncode != 0:
+        notes.append('防抖状态保存失败：git push 出错：' + (r.stderr or '').strip()[:200])
+        return False
+    return True
+
+
 def report_issue():
+    """按防抖裁决开/更新/关 Issue 并保存跨轮状态。
+    返回 (动作, 状态保存是否正常)。首轮异常（hold_bad）不开帖、不标红，
+    只把计数记进状态文件；已有 Issue 时异常照常更新、恢复须连续全好才关。"""
     body_lines = []
     if fixes:
         body_lines.append('**已自动修复并上线：**')
@@ -314,15 +407,42 @@ def report_issue():
     sh('gh', 'label', 'create', 'watchdog', '--force')
     r = sh('gh', 'issue', 'list', '--label', 'watchdog', '--state', 'open', '--json', 'number', '--jq', '.[0].number')
     open_no = r.stdout.strip()
-    abnormal = bool(problems)
-    if abnormal or fixes:
-        if open_no and open_no != 'null':
-            sh('gh', 'issue', 'comment', open_no, '--body', body)
+    has_open = bool(open_no and open_no != 'null')
+    keys = set()
+    for prob in problems:
+        keys.update(_problem_keys(prob))
+    action, new_state = decide_issue(load_state(), bool(problems), has_open, keys)
+    body += (f"\n\n防抖计数：连续异常 {new_state['consecutive_bad']}/{BAD_ROUNDS_TO_OPEN} 轮、"
+             f"连续全好 {new_state['consecutive_good']}/{GOOD_ROUNDS_TO_CLOSE} 轮。")
+    ok = True
+    def gh_issue(*args):
+        nonlocal ok
+        r = sh('gh', 'issue', *args)
+        if r.returncode != 0:
+            ok = False
+            notes.append('Issue 操作失败：gh issue ' + ' '.join(args[:2]) + '：' + (r.stderr or '').strip()[:200])
+    if action == 'open_or_comment':
+        if has_open:
+            gh_issue('comment', open_no, '--body', body)
         else:
-            sh('gh', 'issue', 'create', '--title', '看门狗巡检报告', '--label', 'watchdog', '--body', body)
-    elif open_no and open_no != 'null':
-        sh('gh', 'issue', 'comment', open_no, '--body', '本轮巡检全部正常，自动关闭。')
-        sh('gh', 'issue', 'close', open_no)
+            gh_issue('create', '--title', '看门狗巡检报告', '--label', 'watchdog', '--body', body)
+    elif action == 'hold_bad':
+        notes.append(f'防抖：本轮异常为连续第 {new_state["consecutive_bad"]} 轮，未满 '
+                     f'{BAD_ROUNDS_TO_OPEN} 轮不开 Issue、不标红；下轮仍异常才开帖。明细：'
+                     + '；'.join(problems)[:300])
+    elif action == 'hold_good':
+        gh_issue('comment', open_no, '--body',
+                 '本轮巡检全部正常。恢复迟滞：须连续 '
+                 f"{GOOD_ROUNDS_TO_CLOSE} 轮全好才自动关闭，本轮为第 "
+                 f"{new_state['consecutive_good']} 轮，先观察一轮防反复。")
+    elif action == 'close':
+        gh_issue('comment', open_no, '--body',
+                 f'已连续 {GOOD_ROUNDS_TO_CLOSE} 轮巡检全部正常，自动关闭。')
+        gh_issue('close', open_no)
+    if fixes and has_open and action in ('none', 'hold_good'):
+        gh_issue('comment', open_no, '--body', body)
+    state_ok = persist_state(new_state)
+    return action, ok and state_ok
 
 
 def heartbeat():
@@ -419,12 +539,13 @@ def main():
     mechanical_fixes()
     if fixes:
         commit_and_deploy()
-        hb_ok = True
-    else:
-        hb_ok = heartbeat()
-    report_issue()
-    print(json.dumps({'problems': problems, 'fixes': fixes, 'notes': notes}, ensure_ascii=False, indent=1))
-    return 0 if (hb_ok and not problems) else 1
+    action, report_ok = report_issue()
+    # 心跳在状态提交之后判：防抖状态提交本身也是仓库活动，不必再留心跳提交
+    hb_ok = True if fixes else heartbeat()
+    print(json.dumps({'problems': problems, 'fixes': fixes, 'notes': notes,
+                      'issue_action': action}, ensure_ascii=False, indent=1))
+    # 防抖口径：首轮异常（hold_bad）不标红；连续满轮开帖（open_or_comment）才标红
+    return 0 if (hb_ok and report_ok and action != 'open_or_comment') else 1
 
 
 if __name__ == '__main__':
