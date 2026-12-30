@@ -379,10 +379,10 @@
 - 再点一次新建：Name 填 `CLOUDFLARE_ACCOUNT_ID`，Secret 填账号 ID，点添加。
 **做到这里你应该看到**：机密列表里有这两个名字（只显示名字，值永不再显示，这是正常的、也是应该的）。
 
-![Secrets 名单](https://gcore.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-pan-secrets.png)
+![Secrets 名单](https://cdn.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-pan-secrets.png)
 *Secrets 名单只显示名字（图中 ②，值永不回显）；加新密钥点右上绿按钮（图中 ①），表单填法见下图。*
 
-![新建 Secret 表单](https://gcore.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-secret-form.png)
+![新建 Secret 表单](https://cdn.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-secret-form.png)
 *新建 Secret：① Name 填名字 ② Secret 填值 ③ 点 Add secret。*
 
 3. 触发第一次部署：随便改一个小文件提交推送（比如在网页上点 README → 铅笔图标 → 随便加个空行 → Commit changes 提交）；或者去仓库 **Actions** 页 → 左侧选 **deploy** 工作流 → 点 **Run workflow**（运行工作流）手动跑一次。
@@ -493,7 +493,7 @@ Windows 电脑没有 `cp` 命令的，用文件管理器手动做同样的事：
 1. **建 KV 并绑定（保险箱/扫码绑定要用）**：CF 控制台 → **存储和数据库 → KV** → **创建命名空间**，名字随意（如 `ym-pan-kv`）；回到 Pages 项目 → **设置 → 绑定 → 添加 → KV 命名空间**，变量名**必须填 `PAN_KV`**，选刚建的命名空间，保存后重新部署一次生效。
 2. **设巡检口令 PATROL_KEY**：Pages 项目 → **设置 → 环境变量** → 生产环境添加 `PATROL_KEY`，值自己想一串足够长的随机字符（勾选加密）。它用来：开保险箱设置窗口、调用巡检接口、重绑扫码凭证。**只存这里，不要写进代码或仓库。**（这把钥匙的保管方法与丢失处理，见「新手先看这里」钥匙节第 ③ 把。）
 
-![环境变量与绑定](https://gcore.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/cf-pan-env.png)
+![环境变量与绑定](https://cdn.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/cf-pan-env.png)
 *填好的样子（真实截图）：① 变量和密钥里有 PATROL_KEY，值只显示「已加密」；② 同页绑定里有 PAN_KV。*
 3. **（可选）绑自定义域**：Pages 项目 → **自定义域** → 添加你的域名（域名 DNS 需在 Cloudflare 托管），等 SSL 签发完成即可用自己域名访问。
 4. **验收**：打开站点 → 点「③ 接口自检」全通 → 拿一个真实分享解析出直链 → 换个没登录过的浏览器打开站，确认保险箱能设口令。都过，部署完成。
@@ -622,10 +622,10 @@ fetch('/api/owner', { method: 'POST', headers: { 'Content-Type': 'application/js
 1. 站内「③ 接口自检」卡：看各家官网接口通不通、解析结果旁的路线标注断在哪一段。
 2. 仓库 Actions 看门狗运行记录 + Issues（`watchdog` 标签）：它发现/修了什么都留痕。
 
-![看门狗运行详情](https://gcore.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-pan-run.png)
+![看门狗运行详情](https://cdn.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-pan-run.png)
 *点开一次看门狗运行：每步全绿就是巡检正常（图中 ① 框内为全部步骤，其中「巡检与自愈」是核心一步）；哪步红了展开看日志末尾。*
 
-![看门狗巡检报告 Issue](https://gcore.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-pan-issues.png)
+![看门狗巡检报告 Issue](https://cdn.jsdelivr.net/gh/YiMing918/ym-pan@main/docs/gh-pan-issues.png)
 *看门狗修不了的问题会开成这样的 Issue（图中 ①），照内容处理完关掉即可。*
 3. 判断口诀：接口不通 = 对方维护或封段，等；接口通但解析失败 = 上游改口径，机械故障看门狗自修，其余等代码更新；只你不行 = 先查自己凭证是否过期/缺项。
 4. 易变参数（蓝奏镜像、123 路线）只改 `functions/api/parse.js` 顶部 CONFIG 区；改完先跑仓库冒烟测试再提交。
