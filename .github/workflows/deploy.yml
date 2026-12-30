@@ -4,7 +4,7 @@ name: deploy
 # 需在仓库 Settings → Secrets 添加 CLOUDFLARE_API_TOKEN 与 CLOUDFLARE_ACCOUNT_ID；
 # 没配令牌时部署步自动跳过（Fork 用户可改用 Pages 连 Git 的方式部署，不受影响）。
 # v1.9.2 起：部署前先跑冒烟测试（tests/smoke.mjs），不过不许部署。
-# 工具版本走锁文件：package.json / package-lock.json 锁定 wrangler 3.x，流水线 npm ci
+# 工具版本走锁文件：package.json / package-lock.json 锁定 wrangler 4.x，流水线 npm ci
 # 装本地锁定版，不再每次现拉最新版（半夜工具自升版把部署顶坏的根治法，同 ym-mail 样板）。
 on:
   push:

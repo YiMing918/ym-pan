@@ -430,7 +430,7 @@ wrangler login # 浏览器会弹出来，点允许，授权你的 CF 账号
 node tests/smoke.mjs # 先自检一遍：全绿再部署（这就是方法二那道自检门，手动版）
 mkdir -p dist/functions
 cp index.html _headers dist/ && cp -r functions/. dist/functions/
-npx wrangler@3 pages deploy dist --project-name ym-pan --branch main
+npx wrangler@4 pages deploy dist --project-name ym-pan --branch main
 ```
 
 Windows 电脑没有 `cp` 命令的，用文件管理器手动做同样的事：新建 `dist` 文件夹，把 `index.html`、`_headers` 拷进去，再建 `dist/functions` 把 `functions` 文件夹里的文件全拷进去，然后只执行最后一行部署命令。
