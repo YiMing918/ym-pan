@@ -1,5 +1,7 @@
 {
- "consecutive_bad": 0,
+ "consecutive_bad": 1,
  "consecutive_good": 0,
- "last_problem_keys": []
+ "last_problem_keys": [
+  "直链可用性 阿里：样本分享列目录失败（样本可能被取消或口径变了）：The"
+ ]
 }
